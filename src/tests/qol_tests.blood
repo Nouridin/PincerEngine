@@ -195,3 +195,21 @@ test "MOVE_Q replay encodes decodes and verifies identically" {
         .Mismatch { tick, .. } => assert tick == 999999999u64
     }
 }
+
+test "regression queued orders replay file on disk verifies every tick" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("replays/queued_orders.pincer-replay")?
+        let r = replay_decode(text)?
+        assert r.seed == 2026u64
+        assert r.blood_version == REPLAY_BLOOD_VERSION
+        assert text.contains("MOVE_Q")
+        match replay_verify_headless(r) {
+            .Ok { ticks, checkpoints, final_hash } => {
+                assert ticks == 180u64
+                assert checkpoints == 180u64
+                assert final_hash == 16817126696269966115u64
+            }
+            .Mismatch { tick, .. } => assert tick == 999999999u64
+        }
+    }
+}
