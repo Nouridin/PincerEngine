@@ -107,6 +107,7 @@ pub fn replay_header_text(r: Replay) -> str {
 pub fn replay_cmd_line(tick: u64, cmd: GameCommand) -> str {
     match cmd {
         .Move { unit_id, dest } => "C ${tick} MOVE ${unit_id} ${dest.x} ${dest.y}\n"
+        .MoveQueued { unit_id, dest } => "C ${tick} MOVE_Q ${unit_id} ${dest.x} ${dest.y}\n"
         .Stop { unit_id } => "C ${tick} STOP ${unit_id}\n"
         .Gather { unit_id, node_id } => "C ${tick} GATHER ${unit_id} ${node_id}\n"
         .Build { faction, kind, tx, ty } => "C ${tick} BUILD ${faction_token(faction)} ${building_token(kind)} ${tx} ${ty}\n"
@@ -302,6 +303,12 @@ pub fn replay_decode(text: str) -> Replay fails { ReplayError } {
                 let x = parse_i64_at(toks[4], line_no)?
                 let y = parse_i64_at(toks[5], line_no)?
                 r.commands.push(TimedCommand { tick, cmd: GameCommand.Move { unit_id: uid, dest: Vec2i { x, y } } })
+            } else if kind == "MOVE_Q" {
+                if toks.len() != 6u64 { fail ReplayError { line: line_no, msg: "MOVE_Q expects: C <tick> MOVE_Q <unit_id> <x> <y>" } }
+                let uid = parse_u32_at(toks[3], line_no)?
+                let x = parse_i64_at(toks[4], line_no)?
+                let y = parse_i64_at(toks[5], line_no)?
+                r.commands.push(TimedCommand { tick, cmd: GameCommand.MoveQueued { unit_id: uid, dest: Vec2i { x, y } } })
             } else if kind == "STOP" {
                 if toks.len() != 4u64 { fail ReplayError { line: line_no, msg: "STOP expects: C <tick> STOP <unit_id>" } }
                 let uid = parse_u32_at(toks[3], line_no)?
