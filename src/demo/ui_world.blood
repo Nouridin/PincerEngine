@@ -94,6 +94,7 @@ pub struct GameViewState {
     game: GameState
     cam: Camera
     ctrl: InputController
+    clock: SimClock = sim_clock_new()
     pending_cmds: Vec<GameCommand> = []
     ptr_x: f32 = 640.0
     ptr_y: f32 = 360.0
@@ -248,6 +249,16 @@ pub fn draw_map_view(s: MapViewState, mut v: ui.View<UiMsg>) {
     }
 }
 
+fn hp_bar_color(ratio: f32) -> ui.Color {
+    if ratio > 0.6 {
+        ui.Color.srgb(80u8, 220u8, 95u8, 1.0)
+    } else if ratio > 0.3 {
+        ui.Color.srgb(240u8, 200u8, 60u8, 1.0)
+    } else {
+        ui.Color.srgb(240u8, 80u8, 70u8, 1.0)
+    }
+}
+
 pub fn draw_game_view(s: GameViewState, mut v: ui.View<UiMsg>) {
     let bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(14u8, 16u8, 20u8, 1.0)) })
     v.stack("game_root", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
@@ -303,12 +314,34 @@ pub fn draw_game_view(s: GameViewState, mut v: ui.View<UiMsg>) {
             })
             let _ = v.paint_rect(ui.PaintRect {
                 at: ui.Rect.new(sx, sy - 6.0, z * ratio, 4.0)
-                fill: if ratio > 0.4 { ui.Color.srgb(80u8, 220u8, 95u8, 1.0) } else { ui.Color.srgb(240u8, 80u8, 70u8, 1.0) }
+                fill: hp_bar_color(ratio)
             })
         }
 
-        // 4. Units with selection ring and HP bar when damaged.
+        // 4. Units with selection ring, queued order markers, and HP bars (selected or damaged).
         let scale = FX_SCALE.to_f32()
+        for u in g.world.units {
+            if !controller_is_selected(s.ctrl, u.id) { continue }
+            if u.target is .Some(dest) {
+                let (dsx, dsy) = camera_world_to_screen(s.cam, dest.x.to_f32() / scale, dest.y.to_f32() / scale)
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(dsx - 3.0, dsy - 3.0, 6.0, 6.0)
+                    fill: ui.Color.srgb(110u8, 255u8, 130u8, 0.85)
+                    radius: 3.0
+                })
+            }
+            if g.world.order_queues.get_view(u.id) is .Some(q) {
+                for qd in q {
+                    let (qx, qy) = camera_world_to_screen(s.cam, qd.x.to_f32() / scale, qd.y.to_f32() / scale)
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(qx - 2.5, qy - 2.5, 5.0, 5.0)
+                        fill: ui.Color.srgb(90u8, 210u8, 255u8, 0.85)
+                        radius: 2.5
+                    })
+                }
+            }
+        }
+
         let unit_px = z * 0.6
         if unit_px < 5.0 { unit_px = 5.0 }
         let half = unit_px * 0.5
@@ -324,11 +357,15 @@ pub fn draw_game_view(s: GameViewState, mut v: ui.View<UiMsg>) {
                 border_w: if is_sel { 2.0 } else { 0.0 }
                 border_color: if is_sel { ui.Color.srgb(255u8, 255u8, 110u8, 1.0) } else { ui.Color.clear() }
             })
-            if u.hp < u.max_hp {
+            if is_sel || u.hp < u.max_hp {
                 let ratio = if u.max_hp > 0 { u.hp.to_f32() / u.max_hp.to_f32() } else { 0.0 }
                 let _ = v.paint_rect(ui.PaintRect {
-                    at: ui.Rect.new(sx - half, sy - half - 4.0, unit_px * ratio, 2.5)
-                    fill: ui.Color.srgb(240u8, 85u8, 75u8, 1.0)
+                    at: ui.Rect.new(sx - half, sy - half - 4.5, unit_px, 3.0)
+                    fill: ui.Color.srgb(24u8, 24u8, 28u8, 0.9)
+                })
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(sx - half, sy - half - 4.5, unit_px * ratio, 3.0)
+                    fill: hp_bar_color(ratio)
                 })
             }
         }
@@ -343,7 +380,66 @@ pub fn draw_game_view(s: GameViewState, mut v: ui.View<UiMsg>) {
             })
         }
 
-        // 6. HUD.
+        // 6. Minimap (bottom-right, purely render/UI state).
+        let mm = minimap_rect_for_viewport(s.cam.vw, s.cam.vh, g.world.map_w, g.world.map_h)
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(mm.x - 2.0, mm.y - 2.0, mm.w + 4.0, mm.h + 4.0)
+            fill: ui.Color.srgb(10u8, 12u8, 16u8, 0.92)
+            radius: 3.0
+            border_w: 1.0
+            border_color: ui.Color.srgb(120u8, 134u8, 152u8, 0.85)
+        })
+        let mw_f = g.world.map_w.to_f32()
+        let mh_f = g.world.map_h.to_f32()
+        let tw = mm.w / mw_f
+        let th = mm.h / mh_f
+        let mty: i64 = 0
+        while mty < g.world.map_h {
+            let mtx: i64 = 0
+            while mtx < g.world.map_w {
+                let kind = tilemap_get(g.world.map, mtx, mty)
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(mm.x + mtx.to_f32() * tw, mm.y + mty.to_f32() * th, tw + 0.5, th + 0.5)
+                    fill: tile_ui_color(kind, mtx, mty)
+                })
+                mtx += 1
+            }
+            mty += 1
+        }
+        for node in g.nodes {
+            if node.amount <= 0 { continue }
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(mm.x + node.tx.to_f32() * tw, mm.y + node.ty.to_f32() * th, tw + 1.0, th + 1.0)
+                fill: ui.Color.srgb(245u8, 200u8, 45u8, 1.0)
+            })
+        }
+        for b in g.buildings {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(mm.x + b.tx.to_f32() * tw, mm.y + b.ty.to_f32() * th, tw + 2.0, th + 2.0)
+                fill: building_ui_color(b.faction, b.kind)
+            })
+        }
+        for u in g.world.units {
+            let ux = u.pos.x.to_f32() / scale
+            let uy = u.pos.y.to_f32() / scale
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(mm.x + ux * tw - 1.0, mm.y + uy * th - 1.0, 2.5, 2.5)
+                fill: unit_ui_color(u.faction, u.kind)
+            })
+        }
+        // Camera viewport rectangle on minimap.
+        let vx0 = mm.x + (s.cam.x / mw_f) * mm.w
+        let vy0 = mm.y + (s.cam.y / mh_f) * mm.h
+        let vw_mm = ((s.cam.vw / s.cam.zoom) / mw_f) * mm.w
+        let vh_mm = ((s.cam.vh / s.cam.zoom) / mh_f) * mm.h
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(vx0, vy0, vw_mm, vh_mm)
+            fill: ui.Color.clear()
+            border_w: 1.5
+            border_color: ui.Color.srgb(245u8, 248u8, 255u8, 0.9)
+        })
+
+        // 7. HUD.
         let p_units: u64 = 0u64
         let e_units: u64 = 0u64
         for u in g.world.units {
@@ -354,19 +450,20 @@ pub fn draw_game_view(s: GameViewState, mut v: ui.View<UiMsg>) {
             .Some(.Player) => "PLAYER WINS!"
             .Some(.Enemy) => "ENEMY WINS!"
         }
-        let hud = "M6 Demo [${status}] | FPS: ${s.fps} (${s.last_frame_us} us) | Gold: ${g.player_gold}g (Enemy ${g.enemy_gold}g) | Units: ${p_units} vs ${e_units} | Sel: ${s.ctrl.selected.len()} | Tick: ${g.world.tick}"
+        let pace = if s.clock.paused { "PAUSED" } else { sim_clock_speed_label(s.clock.speed_idx) }
+        let hud = "M6 [${status} | ${pace}] | FPS: ${s.fps} (${s.last_frame_us} us) | Gold: ${g.player_gold}g (E ${g.enemy_gold}g) | Units: ${p_units}v${e_units} | Sel: ${s.ctrl.selected.len()} | Tick: ${g.world.tick}"
         let _ = v.paint_rect(ui.PaintRect {
-            at: ui.Rect.new(10.0, 10.0, 1060.0, 48.0)
+            at: ui.Rect.new(10.0, 10.0, 1140.0, 48.0)
             fill: ui.Color.srgb(10u8, 12u8, 16u8, 0.88)
             radius: 4.0
         })
         let _ = v.paint_text(hud, ui.PaintText {
-            at: ui.Rect.new(18.0, 14.0, 1044.0, 20.0)
+            at: ui.Rect.new(18.0, 14.0, 1124.0, 20.0)
             color: ui.Color.srgb(240u8, 244u8, 250u8, 1.0)
             font: ui.Font { size_pt: 13.0, face: ui.FACE_MONO }
         })
-        let _ = v.paint_text("L-drag: select  |  R-click: move / gather gold  |  B: build Barracks (80g)  |  T: train Soldier (50g)  |  G: train Worker (40g)  |  Esc: quit", ui.PaintText {
-            at: ui.Rect.new(18.0, 34.0, 1044.0, 20.0)
+        let _ = v.paint_text("L-drag: select | R-click: move/gather | Shift+R: queue | Ctrl+1-9/1-9: groups | Space: pause | [/]: speed | B/T/G/X | Esc: quit", ui.PaintText {
+            at: ui.Rect.new(18.0, 34.0, 1124.0, 20.0)
             color: ui.Color.srgb(175u8, 188u8, 205u8, 1.0)
             font: ui.Font { size_pt: 12.0, face: ui.FACE_MONO }
         })

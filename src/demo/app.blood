@@ -376,8 +376,6 @@ fn run_game_window(ai_controls_player: bool, max_frames: u64, record_path: Optio
     let running = true
     let start_ns = std.perf.now_ns()
     let prev_ns = start_ns
-    let sim_accum_ns: u64 = 0u64
-    let sim_step_ns: u64 = 16666667u64
     let fps_window_start_ns = start_ns
     let fps_window_frames: u64 = 0u64
     let total_frames: u64 = 0u64
@@ -387,8 +385,6 @@ fn run_game_window(ai_controls_player: bool, max_frames: u64, record_path: Optio
         let frame_start_ns = std.perf.now_ns()
         let dt_ns = frame_start_ns - prev_ns
         prev_ns = frame_start_ns
-        let clamped_dt = if dt_ns > 100000000u64 { 100000000u64 } else { dt_ns }
-        sim_accum_ns += clamped_dt
 
         let n = sh.poll(0u64, mut evs.items.slice_mut(0u64, evs.len()))
         for i in 0..n {
@@ -400,16 +396,32 @@ fn run_game_window(ai_controls_player: bool, max_frames: u64, record_path: Optio
                 let y = ev.b.to_f32() / 16.0
                 state.ptr_x = x
                 state.ptr_y = y
+                let mm = minimap_rect_for_viewport(state.cam.vw, state.cam.vh, state.game.world.map_w, state.game.world.map_h)
+                if rect2f_contains(mm, x, y) {
+                    // Minimap clicks/drags must never select units or issue orders in the world.
+                    state.ctrl.minimap_dragging = true
+                    state.ctrl.dragging = false
+                    minimap_jump_camera(mut state.cam, mm, x, y, state.game.world.map_w, state.game.world.map_h)
+                    continue
+                }
                 let btn = (ev.mods >> UI_BTN_SHIFT) & UI_BTN_MASK
                 let shift = (ev.mods & 2u32) != 0u32
-                if btn == UI_BTN_RIGHT || (btn == UI_BTN_LEFT && shift) {
+                if btn == UI_BTN_RIGHT {
                     if !state.ctrl.selected.is_empty() {
                         let dest = camera_screen_to_subtile(state.cam, x, y)
                         let tx = tile_of_subtile(dest.x)
                         let ty = tile_of_subtile(dest.y)
-                        if find_node_at(state.game, tx, ty) is .Some(nid) {
+                        if !shift && find_node_at(state.game, tx, ty) is .Some(nid) {
                             for id in state.ctrl.selected {
                                 state.pending_cmds.push(GameCommand.Gather { unit_id: id, node_id: nid })
+                            }
+                        } else if shift {
+                            let mvq: Vec<Command> = []
+                            emit_formation_move_queued(state.ctrl, dest, mut mvq)
+                            for c in mvq {
+                                if c is .MoveQueued { unit_id, dest } {
+                                    state.pending_cmds.push(GameCommand.MoveQueued { unit_id, dest })
+                                }
                             }
                         } else {
                             let mv: Vec<Command> = []
@@ -430,7 +442,9 @@ fn run_game_window(ai_controls_player: bool, max_frames: u64, record_path: Optio
                 state.ptr_x = x
                 state.ptr_y = y
                 let btn = (ev.mods >> UI_BTN_SHIFT) & UI_BTN_MASK
-                if btn == UI_BTN_LEFT && state.ctrl.dragging {
+                if state.ctrl.minimap_dragging {
+                    state.ctrl.minimap_dragging = false
+                } else if btn == UI_BTN_LEFT && state.ctrl.dragging {
                     let unused: Vec<Command> = []
                     controller_on_pointer_up(mut state.ctrl, x, y, false, state.cam, state.game.world, mut unused)
                 }
@@ -446,7 +460,12 @@ fn run_game_window(ai_controls_player: bool, max_frames: u64, record_path: Optio
                     .Move { x, y } => {
                         state.ptr_x = x
                         state.ptr_y = y
-                        controller_on_pointer_move(mut state.ctrl, x, y)
+                        if state.ctrl.minimap_dragging {
+                            let mm = minimap_rect_for_viewport(state.cam.vw, state.cam.vh, state.game.world.map_w, state.game.world.map_h)
+                            minimap_jump_camera(mut state.cam, mm, x, y, state.game.world.map_w, state.game.world.map_h)
+                        } else {
+                            controller_on_pointer_move(mut state.ctrl, x, y)
+                        }
                     }
                     .Wheel { x, y, dy, .. } => {
                         if dy != 0.0 {
@@ -454,14 +473,26 @@ fn run_game_window(ai_controls_player: bool, max_frames: u64, record_path: Optio
                             camera_zoom_at(mut state.cam, x, y, factor, state.game.world.map_w, state.game.world.map_h)
                         }
                     }
-                    .Key { key, .. } => match key {
+                    .Key { key, mods } => match key {
                         .Escape => running = false
+                        .Space => sim_clock_toggle_pause(mut state.clock)
                         .Left => camera_pan_world(mut state.cam, -2.0, 0.0, state.game.world.map_w, state.game.world.map_h)
                         .Right => camera_pan_world(mut state.cam, 2.0, 0.0, state.game.world.map_w, state.game.world.map_h)
                         .Up => camera_pan_world(mut state.cam, 0.0, -2.0, state.game.world.map_w, state.game.world.map_h)
                         .Down => camera_pan_world(mut state.cam, 0.0, 2.0, state.game.world.map_w, state.game.world.map_h)
                         .Char { ch } => {
-                            if ch == 97u32 || ch == 65u32 { camera_pan_world(mut state.cam, -2.0, 0.0, state.game.world.map_w, state.game.world.map_h) }
+                            if ch >= 49u32 && ch <= 57u32 { // '1'..'9' control groups
+                                let slot = (ch - 49u32).to_u64()
+                                if mods.cmd || mods.ctrl {
+                                    controller_assign_group(mut state.ctrl, slot)
+                                } else {
+                                    let _ = controller_recall_group(mut state.ctrl, slot, state.game.world)
+                                }
+                            } else if ch == 91u32 || ch == 44u32 { // '[' or ',' slower
+                                sim_clock_slower(mut state.clock)
+                            } else if ch == 93u32 || ch == 46u32 { // ']' or '.' faster
+                                sim_clock_faster(mut state.clock)
+                            } else if ch == 97u32 || ch == 65u32 { camera_pan_world(mut state.cam, -2.0, 0.0, state.game.world.map_w, state.game.world.map_h) }
                             else if ch == 100u32 || ch == 68u32 { camera_pan_world(mut state.cam, 2.0, 0.0, state.game.world.map_w, state.game.world.map_h) }
                             else if ch == 119u32 || ch == 87u32 { camera_pan_world(mut state.cam, 0.0, -2.0, state.game.world.map_w, state.game.world.map_h) }
                             else if ch == 115u32 || ch == 83u32 { camera_pan_world(mut state.cam, 0.0, 2.0, state.game.world.map_w, state.game.world.map_h) }
@@ -479,6 +510,10 @@ fn run_game_window(ai_controls_player: bool, max_frames: u64, record_path: Optio
                                 for id in state.ctrl.selected {
                                     state.pending_cmds.push(GameCommand.Stop { unit_id: id })
                                 }
+                            } else if ch == 43u32 || ch == 61u32 {
+                                camera_zoom_at(mut state.cam, state.cam.vw * 0.5, state.cam.vh * 0.5, 1.2, state.game.world.map_w, state.game.world.map_h)
+                            } else if ch == 45u32 {
+                                camera_zoom_at(mut state.cam, state.cam.vw * 0.5, state.cam.vh * 0.5, 0.8333333, state.game.world.map_w, state.game.world.map_h)
                             }
                         }
                         _ => ()
@@ -489,7 +524,10 @@ fn run_game_window(ai_controls_player: bool, max_frames: u64, record_path: Optio
         }
         if !running { break }
 
-        while sim_accum_ns >= sim_step_ns {
+        // Pause and speed scale ONLY how many fixed ticks run, never the tick size.
+        // Orders issued while paused stay buffered in `pending_cmds` and run/record on the next tick.
+        let ticks_to_run = sim_clock_advance(mut state.clock, dt_ns)
+        for _ in 0u64..ticks_to_run {
             if state.ai_controls_player {
                 ai_think(state.game, Faction.Player, mut state.pending_cmds)
             }
@@ -499,7 +537,6 @@ fn run_game_window(ai_controls_player: bool, max_frames: u64, record_path: Optio
             recorder = recorder_step(move recorder, sim_tick, state.pending_cmds.view_of(), h)
             state.pending_cmds.clear()
             sim_tick += 1u64
-            sim_accum_ns -= sim_step_ns
         }
 
         w.invalidate()
