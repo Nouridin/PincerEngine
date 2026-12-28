@@ -67,12 +67,18 @@ Indexed lookups barely moved the needle (~1%) because the real combat cost is th
 
 | Input | Action |
 |---|---|
-| Left-drag / click | Box-select or pick player units |
-| Right-click (or Shift+click) | Move selected units in formation, or gather if clicking a gold node |
+| Left-drag / click | Box-select or pick player units (outside minimap) |
+| Left-click / drag on minimap | Jump / pan camera without changing selection or issuing orders |
+| Right-click | Move selected units in formation, or gather if clicking a gold node (clears order queue) |
+| `Shift` + Right-click | Queue move order (`MOVE_Q`) in formation |
+| `Ctrl` + `1`–`9` | Assign current selection to control group 1–9 |
+| `1`–`9` | Recall control group 1–9 (prunes dead units) |
+| `Space` | Toggle pause (orders issued while paused apply and record on resume) |
+| `[` / `]` (or `,` / `.`) | Slower / faster speed (`0.5x`, `1x`, `2x`, `4x`; fixed `60 Hz` tick size unchanged) |
 | `B` | Build a Barracks near the player Depot (`80g`) |
 | `T` | Train a Soldier at the Barracks (`50g`) |
 | `G` | Train a Worker at the Depot (`40g`) |
-| `X` | Stop selected units |
+| `X` | Stop selected units (clears order queue) |
 | `WASD` / Arrow keys | Pan camera |
 | Mouse wheel (or `+` / `-`) | Zoom camera (cursor-anchored) |
 | `Esc` | Quit |
@@ -95,7 +101,9 @@ blood run --release pincer.main -- --replay replays/demo_match.pincer-replay --h
 blood run --release pincer.main -- --replay replays/demo_match.pincer-replay
 ```
 
-A short 180-tick regression recording is tracked at [replays/demo_match.pincer-replay](replays/demo_match.pincer-replay).
+Two 180-tick regression recordings are tracked:
+- [replays/demo_match.pincer-replay](replays/demo_match.pincer-replay) (original match, hash unchanged)
+- [replays/queued_orders.pincer-replay](replays/queued_orders.pincer-replay) (chained `MOVE_Q` queued orders)
 
 ## Architecture
 
