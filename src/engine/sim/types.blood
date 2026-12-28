@@ -94,6 +94,7 @@ pub struct Unit {
 @derive(Copy, std.Eq)
 pub enum Command {
     Move { unit_id: u32, dest: Vec2i }
+    MoveQueued { unit_id: u32, dest: Vec2i }
     Stop { unit_id: u32 }
     SpawnUnit { faction: Faction, kind: UnitKind, pos: Vec2i }
 }

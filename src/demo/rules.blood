@@ -75,6 +75,7 @@ pub struct UnitMeta {
 @derive(Copy, std.Eq)
 pub enum GameCommand {
     Move { unit_id: u32, dest: Vec2i }
+    MoveQueued { unit_id: u32, dest: Vec2i }
     Stop { unit_id: u32 }
     Gather { unit_id: u32, node_id: u32 }
     Build { faction: Faction, kind: BuildingKind, tx: i64, ty: i64 }
@@ -270,6 +271,13 @@ pub fn game_apply_command(mut g: GameState, cmd: GameCommand, mut sim_cmds: Vec<
             }
             sim_cmds.push(Command.Move { unit_id, dest })
         }
+        .MoveQueued { unit_id, dest } => {
+            if game_find_meta(g, unit_id) is .Some(mix) {
+                let m = g.metas[mix]
+                g.metas[mix] = UnitMeta { gather_node_id: .None, returning: false, ..m }
+            }
+            sim_cmds.push(Command.MoveQueued { unit_id, dest })
+        }
         .Stop { unit_id } => {
             if game_find_meta(g, unit_id) is .Some(mix) {
                 let m = g.metas[mix]
@@ -285,6 +293,7 @@ pub fn game_apply_command(mut g: GameState, cmd: GameCommand, mut sim_cmds: Vec<
                             let node = g.nodes[nix]
                             let m = g.metas[mix]
                             g.metas[mix] = UnitMeta { gather_node_id: .Some(node_id), returning: false, ..m }
+                            world_queue_clear(mut g.world, unit_id)
                             sim_cmds.push(Command.Move { unit_id, dest: tile_center_subtile(node.tx, node.ty) })
                         }
                     }
@@ -451,6 +460,7 @@ fn game_update_combat(mut g: GameState) {
 
     // Keep derived ID -> index maps synchronized after removals/compaction.
     game_rebuild_entity_indexes(mut g)
+    world_prune_dead_queues(mut g.world)
 }
 
 fn game_check_winner(mut g: GameState) {

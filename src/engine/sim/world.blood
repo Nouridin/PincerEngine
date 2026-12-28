@@ -14,6 +14,8 @@ pub struct World {
     flow_cache: FlowCache
     next_unit_id: u32 = 1u32
     units: Vec<Unit> = []
+    /// Queued move destinations per unit ID (real sim state; hashed in `units` Vec order when non-empty).
+    order_queues: Map<u32, Vec<Vec2i>> = Map.new()
     /// Derived ID -> index map (excluded from `world_hash`).
     unit_index: Map<u32, u64> = Map.new()
 }
@@ -40,7 +42,64 @@ pub fn world_new(seed: u64, map_w: i64, map_h: i64) -> World {
         flow_cache: flow_cache_new()
         next_unit_id: 1u32
         units: []
+        order_queues: Map.new()
         unit_index: Map.new()
+    }
+}
+
+pub fn world_queue_len(w: World, unit_id: u32) -> u64 {
+    match w.order_queues.get_view(unit_id) {
+        .Some(q) => q.len()
+        .None => 0u64
+    }
+}
+
+pub fn world_queue_clear(mut w: World, unit_id: u32) {
+    let _ = w.order_queues.remove(unit_id)
+}
+
+fn world_queue_push(mut w: World, unit_id: u32, dest: Vec2i) {
+    match w.order_queues.remove(unit_id) {
+        .Some(q) => {
+            q.push(dest)
+            w.order_queues.insert(unit_id, move q)
+        }
+        .None => {
+            let q: Vec<Vec2i> = [dest]
+            w.order_queues.insert(unit_id, move q)
+        }
+    }
+}
+
+fn world_queue_pop_front(mut w: World, unit_id: u32) -> Option<Vec2i> {
+    let .Some(q) = w.order_queues.remove(unit_id) else {
+        return .None
+    }
+    if q.is_empty() {
+        return .None
+    }
+    let first = q[0]
+    if q.len() > 1u64 {
+        let rest: Vec<Vec2i> = Vec.with_capacity<Vec2i>(q.len() - 1u64)
+        for i in 1u64..q.len() {
+            rest.push(q[i])
+        }
+        w.order_queues.insert(unit_id, move rest)
+    }
+    .Some(first)
+}
+
+/// Removes queued orders for any unit ID no longer present in `w.units`.
+pub fn world_prune_dead_queues(mut w: World) {
+    let dead: Vec<u32> = []
+    let keys = w.order_queues.keys_view()
+    for id in keys {
+        if world_find_unit_index(w, id).is_none() {
+            dead.push(id)
+        }
+    }
+    for id in dead {
+        let _ = w.order_queues.remove(id)
     }
 }
 
@@ -96,13 +155,26 @@ pub fn world_apply_command(mut w: World, cmd: Command) {
     match cmd {
         .Move { unit_id, dest } => {
             if world_find_unit_index(w, unit_id) is .Some(ix) {
+                world_queue_clear(mut w, unit_id)
                 let clamped = world_clamp_pos(w, dest)
                 let u = w.units[ix]
                 w.units[ix] = Unit { target: .Some(clamped), ..u }
             }
         }
+        .MoveQueued { unit_id, dest } => {
+            if world_find_unit_index(w, unit_id) is .Some(ix) {
+                let clamped = world_clamp_pos(w, dest)
+                let u = w.units[ix]
+                if u.target.is_none() {
+                    w.units[ix] = Unit { target: .Some(clamped), ..u }
+                } else {
+                    world_queue_push(mut w, unit_id, clamped)
+                }
+            }
+        }
         .Stop { unit_id } => {
             if world_find_unit_index(w, unit_id) is .Some(ix) {
+                world_queue_clear(mut w, unit_id)
                 let u = w.units[ix]
                 w.units[ix] = Unit { target: .None, ..u }
             }
@@ -156,7 +228,8 @@ pub fn world_step(mut w: World, cmds: [Command]) {
 
         if dist_goal_sq <= spd * spd {
             let final_pos = try_move_unit_pos(w.map, u.pos, dest.x, dest.y, max_x, max_y)
-            w.units[i] = Unit { pos: final_pos, target: .None, ..u }
+            let next_target = world_queue_pop_front(mut w, u.id)
+            w.units[i] = Unit { pos: final_pos, target: next_target, ..u }
             continue
         }
 
@@ -167,6 +240,13 @@ pub fn world_step(mut w: World, cmds: [Command]) {
             let fix = flow_cache_get_or_build(mut w.flow_cache, w.map, gx, gy)
             let utx = tile_of_subtile(u.pos.x)
             let uty = tile_of_subtile(u.pos.y)
+            let field_ix = (uty * w.flow_cache.fields[fix].w + utx).to_u64()
+            if w.flow_cache.fields[fix].dist[field_ix] == FLOW_UNREACHABLE {
+                // Destination is walled off / unreachable: skip it so the queue never stalls forever.
+                let next_target = world_queue_pop_front(mut w, u.id)
+                w.units[i] = Unit { target: next_target, ..u }
+                continue
+            }
             if flow_next_waypoint(w.flow_cache.fields[fix], w.map, utx, uty) is .Some(wp) {
                 steer_to = wp
             }
@@ -301,6 +381,21 @@ pub fn world_hash(w: World) -> u64 {
         hash_i64(mut h, u.hp)
         hash_i64(mut h, u.max_hp)
         hash_i64(mut h, u.speed)
+    }
+
+    // Option A: hash non-empty order queues strictly in `w.units` Vec order (never Map order).
+    for u in w.units {
+        if w.order_queues.get_view(u.id) is .Some(q) {
+            if !q.is_empty() {
+                hash_byte(mut h, 0x51u8) // 'Q' queue tag
+                hash_u32(mut h, u.id)
+                hash_u64(mut h, q.len())
+                for d in q {
+                    hash_i64(mut h, d.x)
+                    hash_i64(mut h, d.y)
+                }
+            }
+        }
     }
 
     h.value
