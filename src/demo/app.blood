@@ -322,13 +322,16 @@ fn run_replay_window(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, ui.Wind
     mismatch_exit
 }
 
-fn recorder_step(move opt: Option<ReplayWriter>, tick: u64, cmds: [GameCommand], post_hash: u64) -> Option<ReplayWriter> needs { std.sys.Fs } {
+fn recorder_step(move opt: Option<ReplayWriter>, tick: u64, cmds: [GameCommand], post_hash: u64) -> Option<ReplayWriter> needs { std.sys.Fs, std.sys.Stdio } {
     match move opt {
         .None => .None
         .Some(rw) => {
             let rec_ok = true
             replay_writer_record_tick(mut rw, tick, cmds, post_hash) catch {
-                _ => rec_ok = false
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("warning: failed writing replay tick ${tick}; stopping recording")
+                    rec_ok = false
+                }
             }
             if rec_ok {
                 .Some(move rw)
@@ -523,7 +526,9 @@ fn run_game_window(ai_controls_player: bool, max_frames: u64, record_path: Optio
         .Some(rw) => {
             let fh = game_hash(state.game)
             replay_writer_close(move rw, sim_tick, state.game.winner, fh) catch {
-                _ => ()
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("warning: failed closing replay file cleanly")
+                }
             }
         }
     }
