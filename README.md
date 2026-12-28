@@ -45,7 +45,23 @@ blood run --release pincer.main -- --window-only               # Minimal GPU win
 blood run --release pincer.main -- --bench-m1 --frames 180     # 2,000 moving squares (vsync capped at 60 FPS)
 blood run --release pincer.main -- --m4                        # Squad box-select & move sandbox
 blood run --release pincer.main -- --bench-m5 --frames 600     # 200 units navigating around walls
+blood run --release pincer.main -- --bench-combat --frames 300 # Headless 1,000-unit combat benchmark
 ```
+
+## CI
+
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) pins Blood `0.0.25` and runs `blood check` and `blood test` (which includes the `replays/demo_match.pincer-replay` regression test). `wgpu-native` is not installed in CI.
+
+## Benchmarks (Linux x86-64, `--release`)
+
+1,000-unit combat benchmark (`--bench-combat --frames 300`, seed `2026`, `351` alive at tick 300, hash `16632699022510721621`):
+
+| Version | Median tick (3 runs) | Worst tick (3 runs) |
+|---|---:|---:|
+| Linear ID lookups | `2101 us` (`2100`/`2108`/`2101`) | `3454 us` (`3229`/`3454`/`3354`) |
+| Derived `Map` ID indexes | `2083 us` (`2061`/`2115`/`2083`) | `3478 us` (`2807`/`3478`/`2873`) |
+
+Indexed lookups barely moved the needle (~1%) because the real combat cost is the `O(N²)` target-scanning loop in `game_update_combat` (tracked under Item 8).
 
 ## Controls (Demo Game)
 
