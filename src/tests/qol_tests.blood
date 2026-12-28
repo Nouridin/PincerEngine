@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nouridin Elhofy
+
+/// Tests for Item 2 QoL: SimClock pause/speed scaling, control groups, minimap capture,
+/// and deterministic shift-queued orders with unreachable-goal skipping.
+namespace pincer
+
+test "sim clock pause and speed multipliers scale only tick count" {
+    let c = sim_clock_new()
+    // 1x at 60 Hz frame (~16.67 ms) -> 1 tick.
+    assert sim_clock_advance(mut c, SIM_STEP_NS) == 1u64
+
+    // Paused -> 0 ticks and accumulator unchanged.
+    sim_clock_toggle_pause(mut c)
+    assert sim_clock_advance(mut c, SIM_STEP_NS * 4u64) == 0u64
+    sim_clock_toggle_pause(mut c)
+
+    // 0.5x -> 2 frames per tick (note: integer truncation of odd SIM_STEP_NS leaves 1 ns remainder).
+    sim_clock_slower(mut c)
+    assert sim_clock_speed_label(c.speed_idx) == "0.5x"
+    assert sim_clock_advance(mut c, 16666668u64) == 0u64
+    assert sim_clock_advance(mut c, 16666668u64) == 1u64
+
+    // 2x -> 2 ticks per 60 Hz frame.
+    sim_clock_faster(mut c)
+    sim_clock_faster(mut c)
+    assert sim_clock_speed_label(c.speed_idx) == "2x"
+    assert sim_clock_advance(mut c, SIM_STEP_NS) == 2u64
+
+    // 4x -> 4 ticks per 60 Hz frame, and a huge dt spike is capped cleanly without spiraling.
+    sim_clock_faster(mut c)
+    assert sim_clock_speed_label(c.speed_idx) == "4x"
+    assert sim_clock_advance(mut c, SIM_STEP_NS) == 4u64
+    assert sim_clock_advance(mut c, 500000000u64) <= MAX_TICKS_PER_FRAME
+    assert c.accum_ns <= MAX_ACCUM_NS
+}

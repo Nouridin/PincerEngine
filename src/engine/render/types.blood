@@ -29,3 +29,80 @@ pub enum KeyInput {
     Down
     Char { ch: u32 }
 }
+
+pub const SIM_STEP_NS: u64 = 16666667u64 // 60 Hz fixed timestep
+pub const MAX_FRAME_DT_NS: u64 = 100000000u64 // 100 ms clamp before scaling
+pub const MAX_TICKS_PER_FRAME: u64 = 8u64 // covers 4x even at 30 FPS without spiraling
+pub const MAX_ACCUM_NS: u64 = SIM_STEP_NS * MAX_TICKS_PER_FRAME
+
+/// Fixed-timestep pacing state. Pause and speed scale ONLY how many sim ticks run per frame,
+/// never `SIM_STEP_NS` or simulation math.
+@derive(Copy, std.Eq)
+pub struct SimClock {
+    paused: bool = false
+    /// Speed index: 0 = 0.5x, 1 = 1x, 2 = 2x, 3 = 4x.
+    speed_idx: u8 = 1u8
+    accum_ns: u64 = 0u64
+}
+
+pub fn sim_clock_new() -> SimClock {
+    SimClock {}
+}
+
+pub fn sim_clock_speed_num(idx: u8) -> u64 {
+    match idx {
+        0u8 => 1u64
+        1u8 => 1u64
+        2u8 => 2u64
+        _ => 4u64
+    }
+}
+
+pub fn sim_clock_speed_den(idx: u8) -> u64 {
+    if idx == 0u8 { 2u64 } else { 1u64 }
+}
+
+pub fn sim_clock_speed_label(idx: u8) -> str {
+    match idx {
+        0u8 => "0.5x"
+        1u8 => "1x"
+        2u8 => "2x"
+        _ => "4x"
+    }
+}
+
+pub fn sim_clock_toggle_pause(mut c: SimClock) {
+    c.paused = !c.paused
+}
+
+pub fn sim_clock_slower(mut c: SimClock) {
+    if c.speed_idx > 0u8 {
+        c.speed_idx -= 1u8
+    }
+}
+
+pub fn sim_clock_faster(mut c: SimClock) {
+    if c.speed_idx < 3u8 {
+        c.speed_idx += 1u8
+    }
+}
+
+/// Feeds frame delta `dt_ns` into `c` and returns how many fixed ticks should run this frame.
+pub fn sim_clock_advance(mut c: SimClock, dt_ns: u64) -> u64 {
+    if c.paused {
+        return 0u64
+    }
+    let clamped = if dt_ns > MAX_FRAME_DT_NS { MAX_FRAME_DT_NS } else { dt_ns }
+    let num = sim_clock_speed_num(c.speed_idx)
+    let den = sim_clock_speed_den(c.speed_idx)
+    c.accum_ns += (clamped * num) / den
+    if c.accum_ns > MAX_ACCUM_NS {
+        c.accum_ns = MAX_ACCUM_NS
+    }
+    let ticks: u64 = 0u64
+    while c.accum_ns >= SIM_STEP_NS && ticks < MAX_TICKS_PER_FRAME {
+        c.accum_ns -= SIM_STEP_NS
+        ticks += 1u64
+    }
+    ticks
+}
