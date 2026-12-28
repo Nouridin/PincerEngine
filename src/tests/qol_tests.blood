@@ -34,3 +34,164 @@ test "sim clock pause and speed multipliers scale only tick count" {
     assert sim_clock_advance(mut c, 500000000u64) <= MAX_TICKS_PER_FRAME
     assert c.accum_ns <= MAX_ACCUM_NS
 }
+
+test "control groups assign recall and prune dead units" {
+    let w = world_new(11u64, 32, 32)
+    let u1 = world_spawn_unit(mut w, .Player, .Soldier, tile_center_subtile(2, 2))
+    let u2 = world_spawn_unit(mut w, .Player, .Soldier, tile_center_subtile(3, 2))
+    let ctrl = controller_new()
+    ctrl.selected.push(u1)
+    ctrl.selected.push(u2)
+    controller_assign_group(mut ctrl, 0u64)
+
+    // Clear selection and recall group 1 (slot 0).
+    ctrl.selected.clear()
+    assert controller_recall_group(mut ctrl, 0u64, w) == 2u64
+    assert controller_is_selected(ctrl, u1)
+    assert controller_is_selected(ctrl, u2)
+
+    // Remove u1 from world and verify recall prunes the dead ID.
+    let kept: Vec<Unit> = [w.units[1]]
+    w.units = move kept
+    world_rebuild_unit_index(mut w)
+    assert controller_recall_group(mut ctrl, 0u64, w) == 1u64
+    assert !controller_is_selected(ctrl, u1)
+    assert controller_is_selected(ctrl, u2)
+}
+
+test "queued orders advance in order, hash when non-empty, and clear on non-queued orders" {
+    let wa = world_new(22u64, 24, 24)
+    let wb = world_new(22u64, 24, 24)
+    let u = world_spawn_unit(mut wa, .Player, .Soldier, tile_center_subtile(2, 2))
+    let _ = world_spawn_unit(mut wb, .Player, .Soldier, tile_center_subtile(2, 2))
+
+    // Empty queue -> Option A produces identical hash.
+    assert world_hash(wa) == world_hash(wb)
+
+    let wp1 = tile_center_subtile(6, 2)
+    let wp2 = tile_center_subtile(6, 6)
+    let wp3 = tile_center_subtile(10, 6)
+    let cmds: Vec<Command> = [
+        Command.Move { unit_id: u, dest: wp1 }
+        Command.MoveQueued { unit_id: u, dest: wp2 }
+    ]
+    world_step(mut wa, cmds.view_of())
+    let cmds_b: Vec<Command> = [
+        Command.Move { unit_id: u, dest: wp1 }
+        Command.MoveQueued { unit_id: u, dest: wp3 }
+    ]
+    world_step(mut wb, cmds_b.view_of())
+
+    // Different queued destinations must produce different state hashes.
+    assert world_queue_len(wa, u) == 1u64
+    assert world_hash(wa) != world_hash(wb)
+
+    // Stepping advances unit through wp1 -> wp2 and clears queue.
+    let empty: Vec<Command> = []
+    for _ in 0..200 {
+        world_step(mut wa, empty.view_of())
+    }
+    assert wa.units[0].pos.x == wp2.x
+    assert wa.units[0].pos.y == wp2.y
+    assert wa.units[0].target.is_none()
+    assert world_queue_len(wa, u) == 0u64
+
+    // Non-queued Move clears any queued orders.
+    let qcmds: Vec<Command> = [
+        Command.Move { unit_id: u, dest: wp1 }
+        Command.MoveQueued { unit_id: u, dest: wp3 }
+    ]
+    world_step(mut wa, qcmds.view_of())
+    assert world_queue_len(wa, u) == 1u64
+    let override_cmd: Vec<Command> = [
+        Command.Stop { unit_id: u }
+    ]
+    world_step(mut wa, override_cmd.view_of())
+    assert world_queue_len(wa, u) == 0u64
+}
+
+test "unreachable queued destination is skipped without stalling the queue" {
+    let w = world_new(33u64, 24, 24)
+    // Build a sealed 3x3 wall box around tile (12, 12).
+    tilemap_fill_rect(mut w.map, 11, 11, 13, 13, TileKind.Wall)
+    tilemap_set(mut w.map, 12, 12, TileKind.Grass)
+
+    let u = world_spawn_unit(mut w, .Player, .Soldier, tile_center_subtile(2, 12))
+    let reachable = tile_center_subtile(2, 18)
+    let cmds: Vec<Command> = [
+        Command.MoveQueued { unit_id: u, dest: tile_center_subtile(12, 12) }
+        Command.MoveQueued { unit_id: u, dest: reachable }
+    ]
+    world_step(mut w, cmds.view_of())
+    let empty: Vec<Command> = []
+    for _ in 0..200 {
+        world_step(mut w, empty.view_of())
+    }
+    // Unreachable middle room was skipped and the unit arrived at the next queued order.
+    assert w.units[0].pos.x == reachable.x
+    assert w.units[0].pos.y == reachable.y
+    assert w.units[0].target.is_none()
+}
+
+test "gather clears queued orders and dead unit queues are pruned" {
+    let g = demo_new(44u64)
+    let worker_id = 1u32
+    let cmds: Vec<GameCommand> = [
+        GameCommand.Move { unit_id: worker_id, dest: tile_center_subtile(8, 8) }
+        GameCommand.MoveQueued { unit_id: worker_id, dest: tile_center_subtile(10, 8) }
+    ]
+    game_step(mut g, cmds.view_of())
+    assert world_queue_len(g.world, worker_id) == 1u64
+
+    // Non-queued Gather must clear the queue.
+    let gcmd: Vec<GameCommand> = [
+        GameCommand.Gather { unit_id: worker_id, node_id: 1u32 }
+    ]
+    game_step(mut g, gcmd.view_of())
+    assert world_queue_len(g.world, worker_id) == 0u64
+
+    // Re-queue and kill the unit -> dead queue must be removed.
+    game_step(mut g, cmds.view_of())
+    assert world_queue_len(g.world, worker_id) == 1u64
+    let u0 = g.world.units[0]
+    g.world.units[0] = Unit { hp: 0, ..u0 }
+    let empty: Vec<GameCommand> = []
+    game_step(mut g, empty.view_of())
+    assert world_queue_len(g.world, worker_id) == 0u64
+}
+
+test "MOVE_Q replay encodes decodes and verifies identically" {
+    let g = demo_new(2026u64)
+    let r = replay_new(2026u64, 1u64)
+    let empty: Vec<GameCommand> = []
+    let wp1 = tile_center_subtile(8, 6)
+    let wp2 = tile_center_subtile(8, 10)
+    let wp3 = tile_center_subtile(4, 10)
+
+    for tick in 0u64..180u64 {
+        if tick == 0u64 {
+            let cmds: Vec<GameCommand> = [
+                GameCommand.Move { unit_id: 3u32, dest: wp1 }
+                GameCommand.MoveQueued { unit_id: 3u32, dest: wp2 }
+                GameCommand.MoveQueued { unit_id: 3u32, dest: wp3 }
+            ]
+            game_step(mut g, cmds.view_of())
+            replay_record_tick(mut r, tick, cmds.view_of(), game_hash(g))
+        } else {
+            game_step(mut g, empty.view_of())
+            replay_record_tick(mut r, tick, empty.view_of(), game_hash(g))
+        }
+    }
+    replay_finish(mut r, 180u64, g.winner, game_hash(g))
+
+    let text = replay_encode(r)
+    assert text.contains("MOVE_Q")
+    let decoded = replay_decode(text)?
+    match replay_verify_headless(decoded) {
+        .Ok { ticks, checkpoints, .. } => {
+            assert ticks == 180u64
+            assert checkpoints == 180u64
+        }
+        .Mismatch { tick, .. } => assert tick == 999999999u64
+    }
+}
