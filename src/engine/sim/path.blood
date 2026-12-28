@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nouridin Elhofy
+
+/// Deterministic grid pathfinding: cached BFS flow fields + local spatial-grid separation.
+/// Pure integer math, zero heap allocations per unit.
+namespace pincer
+
+pub const FLOW_UNREACHABLE: i32 = 1000000000
+pub const FLOW_CACHE_SIZE: u64 = 8u64
+
+pub struct FlowField {
+    w: i64
+    h: i64
+    goal_x: i64
+    goal_y: i64
+    dist: Vec<i32> = []
+}
+
+pub struct FlowCache {
+    fields: Vec<FlowField> = []
+    next_evict: u64 = 0u64
+}
+
+pub fn flow_cache_new() -> FlowCache {
+    FlowCache {}
+}
+
+pub fn flow_cache_clear(mut c: FlowCache) {
+    c.fields.clear()
+    c.next_evict = 0u64
+}
+
+pub fn tile_of_subtile(v: i64) -> i64 {
+    if v < 0 { 0 } else { v / FX_SCALE }
+}
+
+pub fn tile_center_subtile(tx: i64, ty: i64) -> Vec2i {
+    Vec2i {
+        x: tx * FX_SCALE + FX_SCALE / 2
+        y: ty * FX_SCALE + FX_SCALE / 2
+    }
+}
+
+/// Finds the nearest walkable tile to `(gx, gy)` using BFS.
+pub fn find_nearest_walkable(m: TileMap, gx: i64, gy: i64) -> (i64, i64) {
+    let cx = clamp_i64(gx, 0, m.w - 1)
+    let cy = clamp_i64(gy, 0, m.h - 1)
+    if tilemap_is_walkable(m, cx, cy) {
+        return (cx, cy)
+    }
+
+    let total = (m.w * m.h).to_u64()
+    let visited: Vec<bool> = Vec.filled<bool>(total, false)
+    let queue: Vec<u32> = []
+    let start_ix = (cy * m.w + cx).to_u64()
+    visited[start_ix] = true
+    queue.push(start_ix.to_u32())
+
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur = queue[head].to_i64()
+        head += 1u64
+        let x = cur % m.w
+        let y = cur / m.w
+        if tilemap_is_walkable(m, x, y) {
+            return (x, y)
+        }
+
+        let dxs: [i64; 4] = [1, -1, 0, 0]
+        let dys: [i64; 4] = [0, 0, 1, -1]
+        for k in 0..4 {
+            let nx = x + dxs[k]
+            let ny = y + dys[k]
+            if tilemap_in_bounds(m, nx, ny) {
+                let nix = (ny * m.w + nx).to_u64()
+                if !visited[nix] {
+                    visited[nix] = true
+                    queue.push(nix.to_u32())
+                }
+            }
+        }
+    }
+    (cx, cy)
+}
+
+pub fn flow_field_build(m: TileMap, raw_gx: i64, raw_gy: i64) -> FlowField {
+    let (gx, gy) = find_nearest_walkable(m, raw_gx, raw_gy)
+    let total = (m.w * m.h).to_u64()
+    let dist: Vec<i32> = Vec.filled<i32>(total, FLOW_UNREACHABLE)
+    let queue: Vec<u32> = Vec.with_capacity<u32>(total)
+
+    if m.w > 0 && m.h > 0 && tilemap_is_walkable(m, gx, gy) {
+        let gix = (gy * m.w + gx).to_u64()
+        dist[gix] = 0
+        queue.push(gix.to_u32())
+    }
+
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur = queue[head].to_i64()
+        head += 1u64
+        let x = cur % m.w
+        let y = cur / m.w
+        let d = dist[cur.to_u64()] + 1
+
+        let dxs: [i64; 4] = [1, -1, 0, 0]
+        let dys: [i64; 4] = [0, 0, 1, -1]
+        for k in 0..4 {
+            let nx = x + dxs[k]
+            let ny = y + dys[k]
+            if tilemap_in_bounds(m, nx, ny) && tilemap_is_walkable(m, nx, ny) {
+                let nix = (ny * m.w + nx).to_u64()
+                if dist[nix] == FLOW_UNREACHABLE {
+                    dist[nix] = d
+                    queue.push(nix.to_u32())
+                }
+            }
+        }
+    }
+
+    FlowField { w: m.w, h: m.h, goal_x: raw_gx, goal_y: raw_gy, dist }
+}
+
+/// Returns the index in `cache.fields` matching `(gx, gy)`, building it if missing.
+pub fn flow_cache_get_or_build(mut cache: FlowCache, m: TileMap, gx: i64, gy: i64) -> u64 {
+    for i in 0..cache.fields.len() {
+        let f = cache.fields[i]
+        if f.w == m.w && f.h == m.h && f.goal_x == gx && f.goal_y == gy {
+            return i
+        }
+    }
+
+    let built = flow_field_build(m, gx, gy)
+    if cache.fields.len() < FLOW_CACHE_SIZE {
+        let ix = cache.fields.len()
+        cache.fields.push(move built)
+        ix
+    } else {
+        let ix = cache.next_evict % FLOW_CACHE_SIZE
+        cache.next_evict += 1u64
+        cache.fields[ix] = move built
+        ix
+    }
+}
+
+/// Picks the best neighbor tile center moving downhill on the flow field.
+/// Prevents diagonal corner-cutting across wall tiles.
+pub fn flow_next_waypoint(field: FlowField, m: TileMap, tx: i64, ty: i64) -> Option<Vec2i> {
+    if !tilemap_in_bounds(m, tx, ty) { return .None }
+    let cur_ix = (ty * field.w + tx).to_u64()
+    let cur_d = field.dist[cur_ix]
+    if cur_d == 0 || cur_d == FLOW_UNREACHABLE {
+        return .None
+    }
+
+    let best_d = cur_d
+    let best_x = tx
+    let best_y = ty
+
+    // Cardinals first (stable order).
+    let cdx: [i64; 4] = [1, -1, 0, 0]
+    let cdy: [i64; 4] = [0, 0, 1, -1]
+    for k in 0..4 {
+        let nx = tx + cdx[k]
+        let ny = ty + cdy[k]
+        if tilemap_in_bounds(m, nx, ny) && tilemap_is_walkable(m, nx, ny) {
+            let nd = field.dist[(ny * field.w + nx).to_u64()]
+            if nd < best_d {
+                best_d = nd
+                best_x = nx
+                best_y = ny
+            }
+        }
+    }
+
+    // Diagonals only if both adjacent cardinals are walkable (no corner clipping).
+    let ddx: [i64; 4] = [1, 1, -1, -1]
+    let ddy: [i64; 4] = [1, -1, 1, -1]
+    for k in 0..4 {
+        let nx = tx + ddx[k]
+        let ny = ty + ddy[k]
+        if tilemap_in_bounds(m, nx, ny) && tilemap_is_walkable(m, nx, ny) {
+            if tilemap_is_walkable(m, tx + ddx[k], ty) && tilemap_is_walkable(m, tx, ty + ddy[k]) {
+                let nd = field.dist[(ny * field.w + nx).to_u64()]
+                if nd < best_d {
+                    best_d = nd
+                    best_x = nx
+                    best_y = ny
+                }
+            }
+        }
+    }
+
+    if best_x == tx && best_y == ty {
+        .None
+    } else {
+        .Some(tile_center_subtile(best_x, best_y))
+    }
+}
+
+/// Fast integer supercover check: true if all tiles along the segment from `a` to `b` are walkable.
+pub fn line_of_sight_clear(m: TileMap, a: Vec2i, b: Vec2i) -> bool {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let adx = if dx < 0 { 0 - dx } else { dx }
+    let ady = if dy < 0 { 0 - dy } else { dy }
+    let steps = (if adx > ady { adx } else { ady }) / (FX_SCALE / 2)
+    if steps <= 0 {
+        return tilemap_is_walkable(m, tile_of_subtile(b.x), tile_of_subtile(b.y))
+    }
+    for s in 0..=steps {
+        let px = a.x + (dx * s) / steps
+        let py = a.y + (dy * s) / steps
+        if !tilemap_is_walkable(m, tile_of_subtile(px), tile_of_subtile(py)) {
+            return false
+        }
+    }
+    true
+}

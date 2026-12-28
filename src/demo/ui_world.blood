@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nouridin Elhofy
+
+/// Live pkg/ui GPU renderers for M3/M4 (map & control), M5 (200-unit pathfinding), and M6 (RTS demo).
+namespace pincer
+
+pub const UI_BTN_LEFT: u32 = 0u32
+pub const UI_BTN_RIGHT: u32 = 1u32
+pub const UI_BTN_MIDDLE: u32 = 2u32
+pub const UI_BTN_SHIFT: u32 = 16u32
+pub const UI_BTN_MASK: u32 = 3u32
+
+@derive(Copy, std.Eq)
+pub enum UiMsg {
+    Noop
+}
+
+pub struct MapViewState {
+    world: World
+    cam: Camera
+    ctrl: InputController
+    pending_cmds: Vec<Command> = []
+    ptr_x: f32 = 640.0
+    ptr_y: f32 = 360.0
+    fps: u64 = 0u64
+    last_frame_us: u64 = 0u64
+    drawn_rects: u64 = 0u64
+    mode_label: str = "M4 Control"
+    is_m5: bool = false
+    crossed_count: u64 = 0u64
+}
+
+pub fn map_view_new(vw: f32, vh: f32) -> MapViewState {
+    let w = world_new(2026u64, 64, 48)
+    tilemap_fill_rect(mut w.map, 0, 0, 63, 0, TileKind.Wall)
+    tilemap_fill_rect(mut w.map, 0, 47, 63, 47, TileKind.Wall)
+    tilemap_fill_rect(mut w.map, 0, 0, 0, 47, TileKind.Wall)
+    tilemap_fill_rect(mut w.map, 63, 0, 63, 47, TileKind.Wall)
+    // Central dividing wall with two wide gaps.
+    tilemap_fill_rect(mut w.map, 30, 8, 32, 20, TileKind.Wall)
+    tilemap_fill_rect(mut w.map, 30, 27, 32, 39, TileKind.Wall)
+    // Water ponds.
+    tilemap_fill_rect(mut w.map, 12, 22, 18, 28, TileKind.Water)
+    tilemap_fill_rect(mut w.map, 45, 10, 52, 15, TileKind.Water)
+    // Resource patches.
+    tilemap_fill_rect(mut w.map, 6, 8, 8, 10, TileKind.Resource)
+    tilemap_fill_rect(mut w.map, 54, 36, 56, 38, TileKind.Resource)
+    tilemap_fill_rect(mut w.map, 29, 23, 33, 24, TileKind.Resource)
+
+    // Spawn a 6x4 squad of player units to box-select and move around.
+    for row in 0..4 {
+        for col in 0..6 {
+            let kind = if row == 0 { UnitKind.Worker } else { UnitKind.Soldier }
+            let _ = world_spawn_unit(mut w, .Player, kind, tile_center_subtile(11 + col.to_i64(), 7 + row.to_i64()))
+        }
+    }
+    for i in 0..4 {
+        let _ = world_spawn_unit(mut w, .Enemy, .Soldier, tile_center_subtile(40 + i.to_i64(), 20 + i.to_i64()))
+    }
+
+    let cam = camera_new(vw, vh)
+    camera_pan_world(mut cam, 2.0, 2.0, w.map_w, w.map_h)
+
+    MapViewState { world: move w, cam, ctrl: controller_new() }
+}
+
+/// Milestone 5 on-screen benchmark: 200 units navigating around a vertical wall.
+pub fn m5_view_new(vw: f32, vh: f32) -> MapViewState {
+    let w = world_new(42u64, 48, 32)
+    tilemap_fill_rect(mut w.map, 22, 6, 23, 25, TileKind.Wall)
+    let cmds: Vec<Command> = []
+    for row in 0..20 {
+        for col in 0..10 {
+            let pos = tile_center_subtile(2 + col.to_i64(), 6 + row.to_i64())
+            let id = world_spawn_unit(mut w, .Player, .Soldier, pos)
+            cmds.push(Command.Move { unit_id: id, dest: tile_center_subtile(38, 16) })
+        }
+    }
+    let cam = camera_new(vw, vh)
+    cam.zoom = 22.0
+    camera_pan_world(mut cam, -1.0, -1.0, w.map_w, w.map_h)
+
+    MapViewState {
+        world: move w
+        cam
+        ctrl: controller_new()
+        pending_cmds: move cmds
+        mode_label: "M5 Pathfinding (200 units)"
+        is_m5: true
+    }
+}
+
+pub struct GameViewState {
+    game: GameState
+    cam: Camera
+    ctrl: InputController
+    pending_cmds: Vec<GameCommand> = []
+    ptr_x: f32 = 640.0
+    ptr_y: f32 = 360.0
+    fps: u64 = 0u64
+    last_frame_us: u64 = 0u64
+    ai_controls_player: bool = false
+}
+
+pub fn game_view_new(vw: f32, vh: f32, ai_controls_player: bool) -> GameViewState {
+    let g = demo_new(2026u64)
+    let cam = camera_new(vw, vh)
+    cam.zoom = 28.0
+    camera_pan_world(mut cam, -1.0, -1.0, g.world.map_w, g.world.map_h)
+    GameViewState {
+        game: move g
+        cam
+        ctrl: controller_new()
+        ai_controls_player
+    }
+}
+
+fn tile_ui_color(kind: TileKind, tx: i64, ty: i64) -> ui.Color {
+    let checker = ((tx + ty) & 1) == 0
+    match kind {
+        .Grass => if checker {
+            ui.Color.srgb(46u8, 76u8, 48u8, 1.0)
+        } else {
+            ui.Color.srgb(39u8, 66u8, 41u8, 1.0)
+        }
+        .Wall => if checker {
+            ui.Color.srgb(106u8, 108u8, 118u8, 1.0)
+        } else {
+            ui.Color.srgb(92u8, 94u8, 104u8, 1.0)
+        }
+        .Water => if checker {
+            ui.Color.srgb(38u8, 92u8, 148u8, 1.0)
+        } else {
+            ui.Color.srgb(32u8, 80u8, 132u8, 1.0)
+        }
+        .Resource => ui.Color.srgb(168u8, 136u8, 46u8, 1.0)
+    }
+}
+
+fn unit_ui_color(faction: Faction, kind: UnitKind) -> ui.Color {
+    match faction {
+        .Player => match kind {
+            .Worker => ui.Color.srgb(90u8, 210u8, 255u8, 1.0)
+            .Soldier => ui.Color.srgb(55u8, 140u8, 255u8, 1.0)
+        }
+        .Enemy => match kind {
+            .Worker => ui.Color.srgb(245u8, 155u8, 80u8, 1.0)
+            .Soldier => ui.Color.srgb(235u8, 70u8, 70u8, 1.0)
+        }
+    }
+}
+
+fn building_ui_color(faction: Faction, kind: BuildingKind) -> ui.Color {
+    match faction {
+        .Player => match kind {
+            .Depot => ui.Color.srgb(40u8, 185u8, 220u8, 1.0)
+            .Barracks => ui.Color.srgb(35u8, 110u8, 230u8, 1.0)
+        }
+        .Enemy => match kind {
+            .Depot => ui.Color.srgb(200u8, 60u8, 60u8, 1.0)
+            .Barracks => ui.Color.srgb(175u8, 50u8, 140u8, 1.0)
+        }
+    }
+}
+
+pub fn draw_map_view(s: MapViewState, mut v: ui.View<UiMsg>) {
+    let bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(14u8, 16u8, 20u8, 1.0)) })
+    v.stack("map_root", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+        let bounds = camera_visible_tiles(s.cam, s.world.map_w, s.world.map_h)
+        let z = s.cam.zoom
+
+        let ty = bounds.y0
+        while ty <= bounds.y1 {
+            let tx = bounds.x0
+            while tx <= bounds.x1 {
+                let kind = tilemap_get(s.world.map, tx, ty)
+                let (sx, sy) = camera_world_to_screen(s.cam, tx.to_f32(), ty.to_f32())
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(sx, sy, z + 0.5, z + 0.5)
+                    fill: tile_ui_color(kind, tx, ty)
+                })
+                tx += 1
+            }
+            ty += 1
+        }
+
+        let scale = FX_SCALE.to_f32()
+        for u in s.world.units {
+            if !controller_is_selected(s.ctrl, u.id) { continue }
+            if u.target is .Some(dest) {
+                let (dsx, dsy) = camera_world_to_screen(s.cam, dest.x.to_f32() / scale, dest.y.to_f32() / scale)
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(dsx - 3.0, dsy - 3.0, 6.0, 6.0)
+                    fill: ui.Color.srgb(110u8, 255u8, 130u8, 0.85)
+                    radius: 3.0
+                })
+            }
+        }
+
+        let unit_px = z * 0.62
+        if unit_px < 4.0 { unit_px = 4.0 }
+        let half = unit_px * 0.5
+        for u in s.world.units {
+            let wx = u.pos.x.to_f32() / scale
+            let wy = u.pos.y.to_f32() / scale
+            let (sx, sy) = camera_world_to_screen(s.cam, wx, wy)
+            if sx + half >= 0.0 && sx - half <= s.cam.vw && sy + half >= 0.0 && sy - half <= s.cam.vh {
+                let is_sel = controller_is_selected(s.ctrl, u.id)
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(sx - half, sy - half, unit_px, unit_px)
+                    fill: unit_ui_color(u.faction, u.kind)
+                    radius: 2.0
+                    border_w: if is_sel { 2.0 } else { 0.0 }
+                    border_color: if is_sel { ui.Color.srgb(255u8, 255u8, 110u8, 1.0) } else { ui.Color.clear() }
+                })
+            }
+        }
+
+        if controller_selection_box(s.ctrl) is .Some(b) {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(b.x, b.y, b.w, b.h)
+                fill: ui.Color.srgb(90u8, 200u8, 255u8, 0.2)
+                border_w: 1.5
+                border_color: ui.Color.srgb(120u8, 225u8, 255u8, 0.95)
+            })
+        }
+
+        let hud = if s.is_m5 {
+            "${s.mode_label} | FPS: ${s.fps} (${s.last_frame_us} us) | crossed: ${s.crossed_count}/200 | tick: ${s.world.tick} | rects: ${s.drawn_rects}"
+        } else {
+            "${s.mode_label} | FPS: ${s.fps} (${s.last_frame_us} us) | selected: ${s.ctrl.selected.len()} | tick: ${s.world.tick} | zoom: ${s.cam.zoom.to_i64()} | rects: ${s.drawn_rects}"
+        }
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(10.0, 10.0, 960.0, 48.0)
+            fill: ui.Color.srgb(10u8, 12u8, 16u8, 0.85)
+            radius: 4.0
+        })
+        let _ = v.paint_text(hud, ui.PaintText {
+            at: ui.Rect.new(18.0, 14.0, 944.0, 20.0)
+            color: ui.Color.srgb(235u8, 240u8, 248u8, 1.0)
+            font: ui.Font { size_pt: 13.0, face: ui.FACE_MONO }
+        })
+        let _ = v.paint_text("Left-drag: box-select  |  Right-click (or Shift+click): move  |  X: stop  |  WASD/Arrows: pan  |  Wheel: zoom  |  Esc: quit", ui.PaintText {
+            at: ui.Rect.new(18.0, 34.0, 944.0, 20.0)
+            color: ui.Color.srgb(175u8, 188u8, 205u8, 1.0)
+            font: ui.Font { size_pt: 12.0, face: ui.FACE_MONO }
+        })
+    }
+}
+
+pub fn draw_game_view(s: GameViewState, mut v: ui.View<UiMsg>) {
+    let bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(14u8, 16u8, 20u8, 1.0)) })
+    v.stack("game_root", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+        let g = s.game
+        let bounds = camera_visible_tiles(s.cam, g.world.map_w, g.world.map_h)
+        let z = s.cam.zoom
+
+        // 1. Tiles.
+        let ty = bounds.y0
+        while ty <= bounds.y1 {
+            let tx = bounds.x0
+            while tx <= bounds.x1 {
+                let kind = tilemap_get(g.world.map, tx, ty)
+                let (sx, sy) = camera_world_to_screen(s.cam, tx.to_f32(), ty.to_f32())
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(sx, sy, z + 0.5, z + 0.5)
+                    fill: tile_ui_color(kind, tx, ty)
+                })
+                tx += 1
+            }
+            ty += 1
+        }
+
+        // 2. Resource nodes (gold crystals with depletion indicator).
+        for node in g.nodes {
+            if node.amount <= 0 { continue }
+            let (sx, sy) = camera_world_to_screen(s.cam, node.tx.to_f32(), node.ty.to_f32())
+            let pad = z * 0.12
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(sx + pad, sy + pad, z - pad * 2.0, z - pad * 2.0)
+                fill: ui.Color.srgb(245u8, 200u8, 45u8, 1.0)
+                radius: 4.0
+                border_w: 1.5
+                border_color: ui.Color.srgb(255u8, 240u8, 150u8, 1.0)
+            })
+        }
+
+        // 3. Buildings with HP bars.
+        for b in g.buildings {
+            let (sx, sy) = camera_world_to_screen(s.cam, b.tx.to_f32(), b.ty.to_f32())
+            let bpad = 1.0
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(sx + bpad, sy + bpad, z - bpad * 2.0, z - bpad * 2.0)
+                fill: building_ui_color(b.faction, b.kind)
+                radius: 3.0
+                border_w: 2.0
+                border_color: ui.Color.srgb(240u8, 245u8, 255u8, 0.9)
+            })
+            let ratio = if b.max_hp > 0 { b.hp.to_f32() / b.max_hp.to_f32() } else { 0.0 }
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(sx, sy - 6.0, z, 4.0)
+                fill: ui.Color.srgb(30u8, 30u8, 30u8, 0.9)
+            })
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(sx, sy - 6.0, z * ratio, 4.0)
+                fill: if ratio > 0.4 { ui.Color.srgb(80u8, 220u8, 95u8, 1.0) } else { ui.Color.srgb(240u8, 80u8, 70u8, 1.0) }
+            })
+        }
+
+        // 4. Units with selection ring and HP bar when damaged.
+        let scale = FX_SCALE.to_f32()
+        let unit_px = z * 0.6
+        if unit_px < 5.0 { unit_px = 5.0 }
+        let half = unit_px * 0.5
+        for u in g.world.units {
+            let wx = u.pos.x.to_f32() / scale
+            let wy = u.pos.y.to_f32() / scale
+            let (sx, sy) = camera_world_to_screen(s.cam, wx, wy)
+            let is_sel = controller_is_selected(s.ctrl, u.id)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(sx - half, sy - half, unit_px, unit_px)
+                fill: unit_ui_color(u.faction, u.kind)
+                radius: 2.0
+                border_w: if is_sel { 2.0 } else { 0.0 }
+                border_color: if is_sel { ui.Color.srgb(255u8, 255u8, 110u8, 1.0) } else { ui.Color.clear() }
+            })
+            if u.hp < u.max_hp {
+                let ratio = if u.max_hp > 0 { u.hp.to_f32() / u.max_hp.to_f32() } else { 0.0 }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(sx - half, sy - half - 4.0, unit_px * ratio, 2.5)
+                    fill: ui.Color.srgb(240u8, 85u8, 75u8, 1.0)
+                })
+            }
+        }
+
+        // 5. Drag selection box.
+        if controller_selection_box(s.ctrl) is .Some(b) {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(b.x, b.y, b.w, b.h)
+                fill: ui.Color.srgb(90u8, 200u8, 255u8, 0.2)
+                border_w: 1.5
+                border_color: ui.Color.srgb(120u8, 225u8, 255u8, 0.95)
+            })
+        }
+
+        // 6. HUD.
+        let p_units: u64 = 0u64
+        let e_units: u64 = 0u64
+        for u in g.world.units {
+            if u.faction == Faction.Player { p_units += 1u64 } else { e_units += 1u64 }
+        }
+        let status = match g.winner {
+            .None => if s.ai_controls_player { "AI vs AI" } else { "PLAYING" }
+            .Some(.Player) => "PLAYER WINS!"
+            .Some(.Enemy) => "ENEMY WINS!"
+        }
+        let hud = "M6 Demo [${status}] | FPS: ${s.fps} (${s.last_frame_us} us) | Gold: ${g.player_gold}g (Enemy ${g.enemy_gold}g) | Units: ${p_units} vs ${e_units} | Sel: ${s.ctrl.selected.len()} | Tick: ${g.world.tick}"
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(10.0, 10.0, 1060.0, 48.0)
+            fill: ui.Color.srgb(10u8, 12u8, 16u8, 0.88)
+            radius: 4.0
+        })
+        let _ = v.paint_text(hud, ui.PaintText {
+            at: ui.Rect.new(18.0, 14.0, 1044.0, 20.0)
+            color: ui.Color.srgb(240u8, 244u8, 250u8, 1.0)
+            font: ui.Font { size_pt: 13.0, face: ui.FACE_MONO }
+        })
+        let _ = v.paint_text("L-drag: select  |  R-click: move / gather gold  |  B: build Barracks (80g)  |  T: train Soldier (50g)  |  G: train Worker (40g)  |  Esc: quit", ui.PaintText {
+            at: ui.Rect.new(18.0, 34.0, 1044.0, 20.0)
+            color: ui.Color.srgb(175u8, 188u8, 205u8, 1.0)
+            font: ui.Font { size_pt: 12.0, face: ui.FACE_MONO }
+        })
+    }
+}

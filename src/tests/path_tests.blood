@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nouridin Elhofy
+
+/// Tests and 60 FPS headless benchmark for Milestone 5: flow-field pathfinding & separation.
+namespace pincer
+
+test "unit routes around a vertical wall without entering it" {
+    let w = world_new(10u64, 24, 24)
+    // Solid wall across column 10 from row 2..18 (gaps at top y=0..1 and bottom y=19..23).
+    tilemap_fill_rect(mut w.map, 10, 2, 10, 18, TileKind.Wall)
+    let id = world_spawn_unit(mut w, .Player, .Soldier, tile_center_subtile(4, 10))
+    let cmds: Vec<Command> = [
+        Command.Move { unit_id: id, dest: tile_center_subtile(18, 10) }
+    ]
+    let empty: Vec<Command> = []
+
+    world_step(mut w, cmds.view_of())
+    for _ in 0..600 {
+        world_step(mut w, empty.view_of())
+        let tx = tile_of_subtile(w.units[0].pos.x)
+        let ty = tile_of_subtile(w.units[0].pos.y)
+        assert tilemap_is_walkable(w.map, tx, ty)
+    }
+
+    // Must have reached the right side of the wall and stopped at goal.
+    let final_tx = tile_of_subtile(w.units[0].pos.x)
+    assert final_tx >= 17
+    assert w.units[0].target.is_none()
+}
+
+fn setup_200_unit_wall_scenario(seed: u64) -> World {
+    let w = world_new(seed, 48, 32)
+    // Central vertical wall with two wide gaps (top rows 2..5, bottom rows 26..29).
+    tilemap_fill_rect(mut w.map, 22, 6, 23, 25, TileKind.Wall)
+    // Spawn 200 units in a 10x20 grid on the left side.
+    for row in 0..20 {
+        for col in 0..10 {
+            let pos = tile_center_subtile(2 + col.to_i64(), 6 + row.to_i64())
+            let _ = world_spawn_unit(mut w, .Player, .Soldier, pos)
+        }
+    }
+    w
+}
+
+test "200 units get around walls deterministically within 60 FPS tick budget" {
+    let wa = setup_200_unit_wall_scenario(42u64)
+    let wb = setup_200_unit_wall_scenario(42u64)
+    assert wa.units.len() == 200u64
+
+    let goal_tx: i64 = 38
+    let goal_ty: i64 = 16
+    let cmds: Vec<Command> = []
+    for u in wa.units {
+        cmds.push(Command.Move {
+            unit_id: u.id
+            dest: tile_center_subtile(goal_tx, goal_ty)
+        })
+    }
+    let empty: Vec<Command> = []
+
+    let start_ns = std.perf.now_ns()
+    world_step(mut wa, cmds.view_of())
+    let ticks: u64 = 600u64
+    for _ in 1u64..ticks {
+        world_step(mut wa, empty.view_of())
+    }
+    let elapsed_ns = std.perf.now_ns() - start_ns
+    let avg_us = (elapsed_ns / ticks) / 1000u64
+    dbg(avg_us)
+
+    // Determinism check against a second identical run.
+    world_step(mut wb, cmds.view_of())
+    for _ in 1u64..ticks {
+        world_step(mut wb, empty.view_of())
+    }
+    assert world_hash(wa) == world_hash(wb)
+
+    // Verify no unit ended up inside a wall and all 200 cleared the wall to the right side.
+    let crossed: u64 = 0u64
+    for u in wa.units {
+        let tx = tile_of_subtile(u.pos.x)
+        let ty = tile_of_subtile(u.pos.y)
+        assert tilemap_is_walkable(wa.map, tx, ty)
+        if tx > 24 {
+            crossed += 1u64
+        }
+    }
+    assert crossed == 200u64
+
+    // Average sim tick budget for 60 FPS is 16,666 us.
+    assert avg_us < 16666u64
+}

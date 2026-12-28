@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nouridin Elhofy
+
+/// Demo RTS game rules: gather, build, train, fight, and win/loss conditions.
+/// Built strictly on top of the deterministic `World` simulation via Commands.
+namespace pincer
+
+pub const COST_DEPOT: i64 = 100
+pub const COST_BARRACKS: i64 = 80
+pub const COST_WORKER: i64 = 40
+pub const COST_SOLDIER: i64 = 50
+pub const WORKER_CARRY_MAX: i64 = 20
+pub const GATHER_RANGE_SQ: i64 = (FX_SCALE * 3 / 2) * (FX_SCALE * 3 / 2)
+pub const ATTACK_RANGE_SQ: i64 = (FX_SCALE * 2) * (FX_SCALE * 2)
+pub const SOLDIER_DMG: i64 = 20
+pub const WORKER_DMG: i64 = 6
+pub const SOLDIER_CD: i64 = 20
+pub const WORKER_CD: i64 = 25
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BuildingKind {
+    Depot
+    Barracks
+}
+
+pub fn building_kind_code(k: BuildingKind) -> u64 {
+    match k {
+        .Depot => 0u64
+        .Barracks => 1u64
+    }
+}
+
+pub fn building_max_hp(k: BuildingKind) -> i64 {
+    match k {
+        .Depot => 400
+        .Barracks => 240
+    }
+}
+
+pub fn building_cost(k: BuildingKind) -> i64 {
+    match k {
+        .Depot => COST_DEPOT
+        .Barracks => COST_BARRACKS
+    }
+}
+
+@derive(Copy, std.Eq)
+pub struct Building {
+    id: u32
+    faction: Faction
+    kind: BuildingKind
+    tx: i64
+    ty: i64
+    hp: i64
+    max_hp: i64
+}
+
+@derive(Copy, std.Eq)
+pub struct ResourceNode {
+    id: u32
+    tx: i64
+    ty: i64
+    amount: i64
+}
+
+@derive(Copy, std.Eq)
+pub struct UnitMeta {
+    unit_id: u32
+    gather_node_id: Option<u32> = .None
+    carrying: i64 = 0
+    returning: bool = false
+    attack_cd: i64 = 0
+}
+
+@derive(Copy, std.Eq)
+pub enum GameCommand {
+    Move { unit_id: u32, dest: Vec2i }
+    Stop { unit_id: u32 }
+    Gather { unit_id: u32, node_id: u32 }
+    Build { faction: Faction, kind: BuildingKind, tx: i64, ty: i64 }
+    Train { building_id: u32, kind: UnitKind }
+}
+
+pub struct GameState {
+    world: World
+    buildings: Vec<Building> = []
+    nodes: Vec<ResourceNode> = []
+    metas: Vec<UnitMeta> = []
+    player_gold: i64 = 100
+    enemy_gold: i64 = 60
+    next_building_id: u32 = 1u32
+    next_node_id: u32 = 1u32
+    winner: Option<Faction> = .None
+}
+
+fn game_find_meta(g: GameState, unit_id: u32) -> Option<u64> {
+    for i in 0..g.metas.len() {
+        if g.metas[i].unit_id == unit_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn game_find_unit(g: GameState, unit_id: u32) -> Option<u64> {
+    for i in 0..g.world.units.len() {
+        if g.world.units[i].id == unit_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn game_find_node(g: GameState, node_id: u32) -> Option<u64> {
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].id == node_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn game_find_building(g: GameState, building_id: u32) -> Option<u64> {
+    for i in 0..g.buildings.len() {
+        if g.buildings[i].id == building_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn game_gold(g: GameState, faction: Faction) -> i64 {
+    match faction {
+        .Player => g.player_gold
+        .Enemy => g.enemy_gold
+    }
+}
+
+fn game_add_gold(mut g: GameState, faction: Faction, delta: i64) {
+    match faction {
+        .Player => g.player_gold += delta
+        .Enemy => g.enemy_gold += delta
+    }
+}
+
+fn game_spawn_unit_internal(mut g: GameState, faction: Faction, kind: UnitKind, pos: Vec2i) -> u32 {
+    let id = world_spawn_unit(mut g.world, faction, kind, pos)
+    g.metas.push(UnitMeta { unit_id: id })
+    id
+}
+
+fn game_spawn_building_internal(mut g: GameState, faction: Faction, kind: BuildingKind, tx: i64, ty: i64) -> u32 {
+    let id = g.next_building_id
+    g.next_building_id += 1u32
+    let hp = building_max_hp(kind)
+    g.buildings.push(Building { id, faction, kind, tx, ty, hp, max_hp: hp })
+    id
+}
+
+fn game_spawn_node_internal(mut g: GameState, tx: i64, ty: i64, amount: i64) -> u32 {
+    let id = g.next_node_id
+    g.next_node_id += 1u32
+    let _ = tilemap_set(mut g.world.map, tx, ty, TileKind.Resource)
+    g.nodes.push(ResourceNode { id, tx, ty, amount })
+    id
+}
+
+pub fn demo_new(seed: u64) -> GameState {
+    let g = GameState {
+        world: world_new(seed, 32, 24)
+        player_gold: 100
+        enemy_gold: 60
+    }
+    // Central ridge with two wide tactical passes (top y=0..5, bottom y=18..23).
+    tilemap_fill_rect(mut g.world.map, 15, 6, 16, 17, TileKind.Wall)
+
+    // Resources.
+    let _ = game_spawn_node_internal(mut g, 2, 8, 500)
+    let _ = game_spawn_node_internal(mut g, 29, 15, 500)
+
+    // Player base (top-left).
+    let _ = game_spawn_building_internal(mut g, .Player, .Depot, 4, 4)
+    let _ = game_spawn_unit_internal(mut g, .Player, .Worker, tile_center_subtile(5, 5))
+    let _ = game_spawn_unit_internal(mut g, .Player, .Worker, tile_center_subtile(3, 5))
+    let _ = game_spawn_unit_internal(mut g, .Player, .Soldier, tile_center_subtile(6, 6))
+
+    // Enemy base (bottom-right).
+    let _ = game_spawn_building_internal(mut g, .Enemy, .Depot, 27, 19)
+    let _ = game_spawn_unit_internal(mut g, .Enemy, .Worker, tile_center_subtile(26, 18))
+    let _ = game_spawn_unit_internal(mut g, .Enemy, .Soldier, tile_center_subtile(25, 17))
+
+    g
+}
+
+fn find_nearest_depot(g: GameState, faction: Faction, pos: Vec2i) -> Option<Building> {
+    let best: Option<Building> = .None
+    let best_d2: i64 = 1000000000000
+    for b in g.buildings {
+        if b.faction == faction && b.kind == BuildingKind.Depot {
+            let d2 = vec2i_dist_sq(pos, tile_center_subtile(b.tx, b.ty))
+            if d2 < best_d2 {
+                best_d2 = d2
+                best = .Some(b)
+            }
+        }
+    }
+    best
+}
+
+pub fn game_apply_command(mut g: GameState, cmd: GameCommand, mut sim_cmds: Vec<Command>) {
+    match cmd {
+        .Move { unit_id, dest } => {
+            if game_find_meta(g, unit_id) is .Some(mix) {
+                let m = g.metas[mix]
+                g.metas[mix] = UnitMeta { gather_node_id: .None, returning: false, ..m }
+            }
+            sim_cmds.push(Command.Move { unit_id, dest })
+        }
+        .Stop { unit_id } => {
+            if game_find_meta(g, unit_id) is .Some(mix) {
+                let m = g.metas[mix]
+                g.metas[mix] = UnitMeta { gather_node_id: .None, returning: false, ..m }
+            }
+            sim_cmds.push(Command.Stop { unit_id })
+        }
+        .Gather { unit_id, node_id } => {
+            if game_find_unit(g, unit_id) is .Some(uix) {
+                if g.world.units[uix].kind == UnitKind.Worker {
+                    if game_find_meta(g, unit_id) is .Some(mix) {
+                        if game_find_node(g, node_id) is .Some(nix) {
+                            let node = g.nodes[nix]
+                            let m = g.metas[mix]
+                            g.metas[mix] = UnitMeta { gather_node_id: .Some(node_id), returning: false, ..m }
+                            sim_cmds.push(Command.Move { unit_id, dest: tile_center_subtile(node.tx, node.ty) })
+                        }
+                    }
+                }
+            }
+        }
+        .Build { faction, kind, tx, ty } => {
+            let cost = building_cost(kind)
+            if game_gold(g, faction) >= cost && tilemap_is_walkable(g.world.map, tx, ty) {
+                game_add_gold(mut g, faction, 0 - cost)
+                let _ = game_spawn_building_internal(mut g, faction, kind, tx, ty)
+            }
+        }
+        .Train { building_id, kind } => {
+            let .Some(bix) = game_find_building(g, building_id) else { return }
+            let b = g.buildings[bix]
+            let can_train = match b.kind {
+                .Depot => kind == UnitKind.Worker
+                .Barracks => kind == UnitKind.Soldier
+            }
+            let cost = match kind {
+                .Worker => COST_WORKER
+                .Soldier => COST_SOLDIER
+            }
+            if can_train && game_gold(g, b.faction) >= cost {
+                game_add_gold(mut g, b.faction, 0 - cost)
+                let (sx, sy) = find_nearest_walkable(g.world.map, b.tx + 1, b.ty + 1)
+                let _ = game_spawn_unit_internal(mut g, b.faction, kind, tile_center_subtile(sx, sy))
+            }
+        }
+    }
+}
+
+fn game_update_gathering(mut g: GameState, mut sim_cmds: Vec<Command>) {
+    for i in 0..g.world.units.len() {
+        let u = g.world.units[i]
+        if u.kind != UnitKind.Worker { continue }
+        let .Some(mix) = game_find_meta(g, u.id) else { continue }
+        let m = g.metas[mix]
+        let .Some(node_id) = m.gather_node_id else { continue }
+
+        if !m.returning {
+            let .Some(nix) = game_find_node(g, node_id) else {
+                g.metas[mix] = UnitMeta { gather_node_id: .None, ..m }
+                continue
+            }
+            let node = g.nodes[nix]
+            let node_pos = tile_center_subtile(node.tx, node.ty)
+            if node.amount <= 0 {
+                g.metas[mix] = UnitMeta { gather_node_id: .None, ..m }
+                continue
+            }
+            if vec2i_dist_sq(u.pos, node_pos) <= GATHER_RANGE_SQ {
+                let take = if node.amount < WORKER_CARRY_MAX { node.amount } else { WORKER_CARRY_MAX }
+                g.nodes[nix] = ResourceNode { amount: node.amount - take, ..node }
+                g.metas[mix] = UnitMeta { carrying: take, returning: true, ..m }
+                if find_nearest_depot(g, u.faction, u.pos) is .Some(depot) {
+                    sim_cmds.push(Command.Move { unit_id: u.id, dest: tile_center_subtile(depot.tx, depot.ty) })
+                }
+            } else if u.target.is_none() {
+                sim_cmds.push(Command.Move { unit_id: u.id, dest: node_pos })
+            }
+        } else {
+            if find_nearest_depot(g, u.faction, u.pos) is .Some(depot) {
+                let dpos = tile_center_subtile(depot.tx, depot.ty)
+                if vec2i_dist_sq(u.pos, dpos) <= GATHER_RANGE_SQ {
+                    game_add_gold(mut g, u.faction, m.carrying)
+                    g.metas[mix] = UnitMeta { carrying: 0, returning: false, ..m }
+                    if game_find_node(g, node_id) is .Some(nix) {
+                        let node = g.nodes[nix]
+                        if node.amount > 0 {
+                            sim_cmds.push(Command.Move { unit_id: u.id, dest: tile_center_subtile(node.tx, node.ty) })
+                        } else {
+                            g.metas[mix] = UnitMeta { gather_node_id: .None, carrying: 0, returning: false, ..m }
+                        }
+                    }
+                } else if u.target.is_none() {
+                    sim_cmds.push(Command.Move { unit_id: u.id, dest: dpos })
+                }
+            }
+        }
+    }
+}
+
+fn game_update_combat(mut g: GameState) {
+    // Decrement cooldowns and attack nearest enemy unit or building in range.
+    let un = g.world.units.len()
+    for i in 0..un {
+        let u = g.world.units[i]
+        if u.hp <= 0 { continue }
+        let .Some(mix) = game_find_meta(g, u.id) else { continue }
+        let m = g.metas[mix]
+        if m.attack_cd > 0 {
+            g.metas[mix] = UnitMeta { attack_cd: m.attack_cd - 1, ..m }
+            continue
+        }
+
+        let dmg = if u.kind == UnitKind.Soldier { SOLDIER_DMG } else { WORKER_DMG }
+        let cd = if u.kind == UnitKind.Soldier { SOLDIER_CD } else { WORKER_CD }
+
+        // Prefer enemy units in range first.
+        let target_u: Option<u64> = .None
+        let best_d2: i64 = ATTACK_RANGE_SQ + 1
+        for j in 0..un {
+            let v = g.world.units[j]
+            if v.faction != u.faction && v.hp > 0 {
+                let d2 = vec2i_dist_sq(u.pos, v.pos)
+                if d2 <= ATTACK_RANGE_SQ && d2 < best_d2 {
+                    best_d2 = d2
+                    target_u = .Some(j)
+                }
+            }
+        }
+
+        if target_u is .Some(tj) {
+            let tv = g.world.units[tj]
+            g.world.units[tj] = Unit { hp: tv.hp - dmg, ..tv }
+            g.metas[mix] = UnitMeta { attack_cd: cd, ..m }
+            continue
+        }
+
+        // Otherwise attack enemy buildings in range.
+        let target_b: Option<u64> = .None
+        best_d2 = ATTACK_RANGE_SQ + 1
+        for bi in 0..g.buildings.len() {
+            let b = g.buildings[bi]
+            if b.faction != u.faction && b.hp > 0 {
+                let d2 = vec2i_dist_sq(u.pos, tile_center_subtile(b.tx, b.ty))
+                if d2 <= ATTACK_RANGE_SQ && d2 < best_d2 {
+                    best_d2 = d2
+                    target_b = .Some(bi)
+                }
+            }
+        }
+        if target_b is .Some(bi) {
+            let tb = g.buildings[bi]
+            g.buildings[bi] = Building { hp: tb.hp - dmg, ..tb }
+            g.metas[mix] = UnitMeta { attack_cd: cd, ..m }
+        }
+    }
+
+    // Remove dead units and their metadata in stable order.
+    let alive_units: Vec<Unit> = []
+    let alive_metas: Vec<UnitMeta> = []
+    for u in g.world.units {
+        if u.hp > 0 {
+            alive_units.push(u)
+            if game_find_meta(g, u.id) is .Some(mix) {
+                alive_metas.push(g.metas[mix])
+            }
+        }
+    }
+    g.world.units = move alive_units
+    g.metas = move alive_metas
+
+    // Remove destroyed buildings in stable order.
+    let alive_buildings: Vec<Building> = []
+    for b in g.buildings {
+        if b.hp > 0 {
+            alive_buildings.push(b)
+        }
+    }
+    g.buildings = move alive_buildings
+}
+
+fn game_check_winner(mut g: GameState) {
+    let player_alive = false
+    let enemy_alive = false
+    for b in g.buildings {
+        if b.faction == Faction.Player { player_alive = true }
+        else { enemy_alive = true }
+    }
+    if !enemy_alive {
+        g.winner = .Some(Faction.Player)
+    } else if !player_alive {
+        g.winner = .Some(Faction.Enemy)
+    }
+}
+
+pub fn game_step(mut g: GameState, cmds: [GameCommand]) {
+    if g.winner.is_some() { return }
+    let sim_cmds: Vec<Command> = []
+    for cmd in cmds {
+        game_apply_command(mut g, cmd, mut sim_cmds)
+    }
+    game_update_gathering(mut g, mut sim_cmds)
+    game_update_combat(mut g)
+    world_step(mut g.world, sim_cmds.view_of())
+    game_check_winner(mut g)
+}
+
+pub fn game_hash(g: GameState) -> u64 {
+    let h = hasher_new()
+    hash_u64(mut h, world_hash(g.world))
+    hash_i64(mut h, g.player_gold)
+    hash_i64(mut h, g.enemy_gold)
+    hash_u32(mut h, g.next_building_id)
+    hash_u32(mut h, g.next_node_id)
+    hash_u64(mut h, g.buildings.len())
+    for b in g.buildings {
+        hash_u32(mut h, b.id)
+        hash_u64(mut h, faction_code(b.faction))
+        hash_u64(mut h, building_kind_code(b.kind))
+        hash_i64(mut h, b.tx)
+        hash_i64(mut h, b.ty)
+        hash_i64(mut h, b.hp)
+        hash_i64(mut h, b.max_hp)
+    }
+    hash_u64(mut h, g.nodes.len())
+    for n in g.nodes {
+        hash_u32(mut h, n.id)
+        hash_i64(mut h, n.tx)
+        hash_i64(mut h, n.ty)
+        hash_i64(mut h, n.amount)
+    }
+    hash_u64(mut h, g.metas.len())
+    for m in g.metas {
+        hash_u32(mut h, m.unit_id)
+        match m.gather_node_id {
+            .None => hash_bool(mut h, false)
+            .Some(nid) => {
+                hash_bool(mut h, true)
+                hash_u32(mut h, nid)
+            }
+        }
+        hash_i64(mut h, m.carrying)
+        hash_bool(mut h, m.returning)
+        hash_i64(mut h, m.attack_cd)
+    }
+    match g.winner {
+        .None => hash_byte(mut h, 0u8)
+        .Some(.Player) => hash_byte(mut h, 1u8)
+        .Some(.Enemy) => hash_byte(mut h, 2u8)
+    }
+    h.value
+}

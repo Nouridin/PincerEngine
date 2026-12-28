@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nouridin Elhofy
+
+/// Simple deterministic AI that issues the exact same GameCommand values as the player.
+namespace pincer
+
+fn ai_nearest_node(g: GameState, pos: Vec2i) -> Option<u32> {
+    let best_id: Option<u32> = .None
+    let best_d2: i64 = 1000000000000
+    for n in g.nodes {
+        if n.amount > 0 {
+            let d2 = vec2i_dist_sq(pos, tile_center_subtile(n.tx, n.ty))
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_id = .Some(n.id)
+            }
+        }
+    }
+    best_id
+}
+
+pub fn ai_think(g: GameState, faction: Faction, mut out_cmds: Vec<GameCommand>) {
+    if g.winner.is_some() { return }
+    let gold = game_gold(g, faction)
+    let enemy_faction = if faction == Faction.Player { Faction.Enemy } else { Faction.Player }
+
+    let my_depot: Option<Building> = .None
+    let my_barracks: Option<Building> = .None
+    let enemy_depot: Option<Building> = .None
+    for b in g.buildings {
+        if b.faction == faction {
+            if b.kind == BuildingKind.Depot && my_depot.is_none() { my_depot = .Some(b) }
+            if b.kind == BuildingKind.Barracks && my_barracks.is_none() { my_barracks = .Some(b) }
+        } else if b.faction == enemy_faction && b.kind == BuildingKind.Depot && enemy_depot.is_none() {
+            enemy_depot = .Some(b)
+        }
+    }
+
+    // 1. Send idle workers to gather the nearest resource node.
+    for u in g.world.units {
+        if u.faction == faction && u.kind == UnitKind.Worker {
+            if game_find_meta(g, u.id) is .Some(mix) {
+                if g.metas[mix].gather_node_id.is_none() {
+                    if ai_nearest_node(g, u.pos) is .Some(nid) {
+                        out_cmds.push(GameCommand.Gather { unit_id: u.id, node_id: nid })
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Build a Barracks when affordable, otherwise train Soldiers.
+    if my_barracks.is_none() && gold >= COST_BARRACKS {
+        if my_depot is .Some(d) {
+            let bx = if d.tx > 2 { d.tx - 2 } else { d.tx + 2 }
+            let by = d.ty
+            out_cmds.push(GameCommand.Build { faction, kind: .Barracks, tx: bx, ty: by })
+        }
+    } else if my_barracks is .Some(b) && gold >= COST_SOLDIER {
+        if g.world.tick % 60u64 == 0u64 {
+            out_cmds.push(GameCommand.Train { building_id: b.id, kind: .Soldier })
+        }
+    }
+
+    // 3. When we have 2+ soldiers, rally them toward the enemy Depot.
+    let soldier_count: u64 = 0u64
+    for u in g.world.units {
+        if u.faction == faction && u.kind == UnitKind.Soldier {
+            soldier_count += 1u64
+        }
+    }
+    if soldier_count >= 2u64 && g.world.tick % 90u64 == 0u64 {
+        if enemy_depot is .Some(ed) {
+            let dest = tile_center_subtile(ed.tx, ed.ty)
+            for u in g.world.units {
+                if u.faction == faction && u.kind == UnitKind.Soldier {
+                    out_cmds.push(GameCommand.Move { unit_id: u.id, dest })
+                }
+            }
+        }
+    }
+}

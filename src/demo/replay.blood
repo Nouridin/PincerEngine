@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nouridin Elhofy
+
+/// Replay recording, strict line-numbered decoding, streaming flush, and verification.
+namespace pincer
+
+pub const REPLAY_FORMAT_VERSION: u64 = 1u64
+pub const REPLAY_BLOOD_VERSION: str = "0.0.25"
+pub const REPLAY_SETUP_DEMO: str = "demo_v1"
+pub const REPLAY_DEFAULT_HASH_INTERVAL: u64 = 1u64
+
+@derive(Copy, std.Eq)
+pub struct TimedCommand {
+    tick: u64
+    cmd: GameCommand
+}
+
+@derive(Copy, std.Eq)
+pub struct HashCheckpoint {
+    tick: u64
+    hash: u64
+}
+
+pub struct ReplayError {
+    line: u64
+    msg: str
+}
+
+pub struct Replay {
+    version: u64 = REPLAY_FORMAT_VERSION
+    blood_version: str = REPLAY_BLOOD_VERSION
+    seed: u64 = 2026u64
+    setup: str = REPLAY_SETUP_DEMO
+    map_w: i64 = 32
+    map_h: i64 = 24
+    player_gold: i64 = 100
+    enemy_gold: i64 = 60
+    hash_interval: u64 = REPLAY_DEFAULT_HASH_INTERVAL
+    commands: Vec<TimedCommand> = []
+    hashes: Vec<HashCheckpoint> = []
+    has_end: bool = false
+    end_ticks: u64 = 0u64
+    end_winner: Option<Faction> = .None
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ReplayVerifyResult {
+    Ok { ticks: u64, checkpoints: u64, final_hash: u64 }
+    Mismatch { tick: u64, expected: u64, actual: u64 }
+}
+
+pub fn replay_new(seed: u64, hash_interval: u64) -> Replay {
+    let g = demo_new(seed)
+    Replay {
+        version: REPLAY_FORMAT_VERSION
+        blood_version: REPLAY_BLOOD_VERSION
+        seed
+        setup: REPLAY_SETUP_DEMO
+        map_w: g.world.map_w
+        map_h: g.world.map_h
+        player_gold: g.player_gold
+        enemy_gold: g.enemy_gold
+        hash_interval: if hash_interval == 0u64 { 1u64 } else { hash_interval }
+    }
+}
+
+fn faction_token(f: Faction) -> str {
+    match f {
+        .Player => "P"
+        .Enemy => "E"
+    }
+}
+
+fn building_token(k: BuildingKind) -> str {
+    match k {
+        .Depot => "DEPOT"
+        .Barracks => "BARRACKS"
+    }
+}
+
+fn unit_kind_token(k: UnitKind) -> str {
+    match k {
+        .Worker => "WORKER"
+        .Soldier => "SOLDIER"
+    }
+}
+
+fn winner_token(w: Option<Faction>) -> str {
+    match w {
+        .None => "NONE"
+        .Some(.Player) => "P"
+        .Some(.Enemy) => "E"
+    }
+}
+
+pub fn replay_header_text(r: Replay) -> str {
+    let s = "PINCER_REPLAY ${r.version}\n"
+    s.push("blood ${r.blood_version}\n")
+    s.push("seed ${r.seed}\n")
+    s.push("setup ${r.setup}\n")
+    s.push("map ${r.map_w} ${r.map_h}\n")
+    s.push("gold ${r.player_gold} ${r.enemy_gold}\n")
+    s.push("hash_interval ${r.hash_interval}\n")
+    s
+}
+
+pub fn replay_cmd_line(tick: u64, cmd: GameCommand) -> str {
+    match cmd {
+        .Move { unit_id, dest } => "C ${tick} MOVE ${unit_id} ${dest.x} ${dest.y}\n"
+        .Stop { unit_id } => "C ${tick} STOP ${unit_id}\n"
+        .Gather { unit_id, node_id } => "C ${tick} GATHER ${unit_id} ${node_id}\n"
+        .Build { faction, kind, tx, ty } => "C ${tick} BUILD ${faction_token(faction)} ${building_token(kind)} ${tx} ${ty}\n"
+        .Train { building_id, kind } => "C ${tick} TRAIN ${building_id} ${unit_kind_token(kind)}\n"
+    }
+}
+
+pub fn replay_hash_line(tick: u64, hash: u64) -> str {
+    "H ${tick} ${hash}\n"
+}
+
+pub fn replay_end_line(ticks: u64, winner: Option<Faction>) -> str {
+    "END ${ticks} ${winner_token(winner)}\n"
+}
+
+pub fn replay_encode(r: Replay) -> str {
+    let out = replay_header_text(r)
+    for tc in r.commands {
+        out.push(replay_cmd_line(tc.tick, tc.cmd))
+    }
+    for hc in r.hashes {
+        out.push(replay_hash_line(hc.tick, hc.hash))
+    }
+    if r.has_end {
+        out.push(replay_end_line(r.end_ticks, r.end_winner))
+    }
+    out
+}
+
+pub fn replay_record_tick(mut r: Replay, tick: u64, cmds: [GameCommand], post_hash: u64) {
+    for c in cmds {
+        r.commands.push(TimedCommand { tick, cmd: c })
+    }
+    if r.hash_interval == 0u64 || (tick % r.hash_interval == 0u64) {
+        r.hashes.push(HashCheckpoint { tick, hash: post_hash })
+    }
+}
+
+pub fn replay_finish(mut r: Replay, total_ticks: u64, winner: Option<Faction>, final_hash: u64) {
+    if total_ticks > 0u64 {
+        let last_tick = total_ticks - 1u64
+        if r.hashes.is_empty() || r.hashes[r.hashes.len() - 1u64].tick != last_tick {
+            r.hashes.push(HashCheckpoint { tick: last_tick, hash: final_hash })
+        }
+    }
+    r.has_end = true
+    r.end_ticks = total_ticks
+    r.end_winner = winner
+}
+
+/// Streaming replay writer backed by an open OS file descriptor.
+/// Flushes each chunk and calls `Fs.sync(..., .Data)` so crashes don't lose recorded ticks.
+pub struct ReplayWriter {
+    fd: std.os.Fd
+    offset: u64 = 0u64
+    hash_interval: u64 = REPLAY_DEFAULT_HASH_INTERVAL
+}
+
+fn writer_append(mut w: ReplayWriter, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    if bytes.is_empty() { return }
+    let written = std.sys.write_at_non_append_fd(w.fd, w.offset, bytes.view_of())?
+    w.offset += written
+}
+
+pub fn replay_writer_open(path: str, seed: u64, hash_interval: u64) -> ReplayWriter needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    let w = ReplayWriter {
+        fd
+        offset: 0u64
+        hash_interval: if hash_interval == 0u64 { 1u64 } else { hash_interval }
+    }
+    errdefer { std.sys.Fs.close_quiet(move w.fd) }
+    let header = replay_header_text(replay_new(seed, w.hash_interval))
+    writer_append(mut w, header)?
+    std.sys.Fs.sync(w.fd, std.os.SyncMode.Ordered)?
+    w
+}
+
+pub fn replay_writer_record_tick(mut w: ReplayWriter, tick: u64, cmds: [GameCommand], post_hash: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = ""
+    for c in cmds {
+        buf.push(replay_cmd_line(tick, c))
+    }
+    if w.hash_interval == 0u64 || (tick % w.hash_interval == 0u64) {
+        buf.push(replay_hash_line(tick, post_hash))
+    }
+    if !buf.is_empty() {
+        writer_append(mut w, buf)?
+        std.sys.Fs.sync(w.fd, std.os.SyncMode.Ordered)?
+    }
+}
+
+pub fn replay_writer_close(move w: ReplayWriter, total_ticks: u64, winner: Option<Faction>, _final_hash: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    errdefer { std.sys.Fs.close_quiet(move w.fd) }
+    let tail = replay_end_line(total_ticks, winner)
+    writer_append(mut w, tail)?
+    std.sys.Fs.sync(w.fd, std.os.SyncMode.Ordered)?
+    std.sys.Fs.close_quiet(move w.fd)
+}
+
+fn parse_u64_at(tok: str, line: u64) -> u64 fails { ReplayError } {
+    std.num.parse_u64(tok) catch {
+        _ => fail ReplayError { line, msg: "expected unsigned integer, got '${tok}'" }
+    }
+}
+
+fn parse_i64_at(tok: str, line: u64) -> i64 fails { ReplayError } {
+    std.num.parse_i64(tok) catch {
+        _ => fail ReplayError { line, msg: "expected integer, got '${tok}'" }
+    }
+}
+
+fn parse_u32_at(tok: str, line: u64) -> u32 fails { ReplayError } {
+    let v = parse_u64_at(tok, line)?
+    if v > 4294967295u64 {
+        fail ReplayError { line, msg: "u32 out of range: '${tok}'" }
+    }
+    v.to_u32()
+}
+
+fn parse_faction_at(tok: str, line: u64) -> Faction fails { ReplayError } {
+    if tok == "P" { Faction.Player }
+    else if tok == "E" { Faction.Enemy }
+    else { fail ReplayError { line, msg: "unknown faction '${tok}' (expected P or E)" } }
+}
+
+fn parse_building_at(tok: str, line: u64) -> BuildingKind fails { ReplayError } {
+    if tok == "DEPOT" { BuildingKind.Depot }
+    else if tok == "BARRACKS" { BuildingKind.Barracks }
+    else { fail ReplayError { line, msg: "unknown building kind '${tok}'" } }
+}
+
+fn parse_unit_kind_at(tok: str, line: u64) -> UnitKind fails { ReplayError } {
+    if tok == "WORKER" { UnitKind.Worker }
+    else if tok == "SOLDIER" { UnitKind.Soldier }
+    else { fail ReplayError { line, msg: "unknown unit kind '${tok}'" } }
+}
+
+/// Decodes a replay file strictly, rejecting malformed lines and unknown commands with 1-based line numbers.
+/// A replay without an `END` line is allowed and replays up to its last complete `H` checkpoint.
+pub fn replay_decode(text: str) -> Replay fails { ReplayError } {
+    let r = Replay {}
+    let saw_magic = false
+    let lines = text.lines()
+
+    for idx in 0..lines.len() {
+        let line_no = idx + 1u64
+        let raw = lines[idx].trim()
+        if raw.is_empty() || raw.starts_with("#") {
+            continue
+        }
+        let toks = raw.split(" ")
+        let op = toks[0]
+
+        if op == "PINCER_REPLAY" {
+            if toks.len() != 2u64 { fail ReplayError { line: line_no, msg: "malformed PINCER_REPLAY header" } }
+            let ver = parse_u64_at(toks[1], line_no)?
+            if ver != REPLAY_FORMAT_VERSION {
+                fail ReplayError { line: line_no, msg: "unsupported replay version ${ver}" }
+            }
+            r.version = ver
+            saw_magic = true
+        } else if !saw_magic {
+            fail ReplayError { line: line_no, msg: "expected PINCER_REPLAY header before '${op}'" }
+        } else if op == "blood" {
+            if toks.len() != 2u64 { fail ReplayError { line: line_no, msg: "malformed blood version line" } }
+            r.blood_version = toks[1].clone()
+        } else if op == "seed" {
+            if toks.len() != 2u64 { fail ReplayError { line: line_no, msg: "malformed seed line" } }
+            r.seed = parse_u64_at(toks[1], line_no)?
+        } else if op == "setup" {
+            if toks.len() != 2u64 { fail ReplayError { line: line_no, msg: "malformed setup line" } }
+            r.setup = toks[1].clone()
+        } else if op == "map" {
+            if toks.len() != 3u64 { fail ReplayError { line: line_no, msg: "malformed map line (expected map W H)" } }
+            r.map_w = parse_i64_at(toks[1], line_no)?
+            r.map_h = parse_i64_at(toks[2], line_no)?
+        } else if op == "gold" {
+            if toks.len() != 3u64 { fail ReplayError { line: line_no, msg: "malformed gold line (expected gold P E)" } }
+            r.player_gold = parse_i64_at(toks[1], line_no)?
+            r.enemy_gold = parse_i64_at(toks[2], line_no)?
+        } else if op == "hash_interval" {
+            if toks.len() != 2u64 { fail ReplayError { line: line_no, msg: "malformed hash_interval line" } }
+            r.hash_interval = parse_u64_at(toks[1], line_no)?
+        } else if op == "C" {
+            if toks.len() < 3u64 { fail ReplayError { line: line_no, msg: "malformed command line" } }
+            let tick = parse_u64_at(toks[1], line_no)?
+            let kind = toks[2]
+            if kind == "MOVE" {
+                if toks.len() != 6u64 { fail ReplayError { line: line_no, msg: "MOVE expects: C <tick> MOVE <unit_id> <x> <y>" } }
+                let uid = parse_u32_at(toks[3], line_no)?
+                let x = parse_i64_at(toks[4], line_no)?
+                let y = parse_i64_at(toks[5], line_no)?
+                r.commands.push(TimedCommand { tick, cmd: GameCommand.Move { unit_id: uid, dest: Vec2i { x, y } } })
+            } else if kind == "STOP" {
+                if toks.len() != 4u64 { fail ReplayError { line: line_no, msg: "STOP expects: C <tick> STOP <unit_id>" } }
+                let uid = parse_u32_at(toks[3], line_no)?
+                r.commands.push(TimedCommand { tick, cmd: GameCommand.Stop { unit_id: uid } })
+            } else if kind == "GATHER" {
+                if toks.len() != 5u64 { fail ReplayError { line: line_no, msg: "GATHER expects: C <tick> GATHER <unit_id> <node_id>" } }
+                let uid = parse_u32_at(toks[3], line_no)?
+                let nid = parse_u32_at(toks[4], line_no)?
+                r.commands.push(TimedCommand { tick, cmd: GameCommand.Gather { unit_id: uid, node_id: nid } })
+            } else if kind == "BUILD" {
+                if toks.len() != 7u64 { fail ReplayError { line: line_no, msg: "BUILD expects: C <tick> BUILD <P|E> <KIND> <tx> <ty>" } }
+                let fac = parse_faction_at(toks[3], line_no)?
+                let bk = parse_building_at(toks[4], line_no)?
+                let tx = parse_i64_at(toks[5], line_no)?
+                let ty = parse_i64_at(toks[6], line_no)?
+                r.commands.push(TimedCommand { tick, cmd: GameCommand.Build { faction: fac, kind: bk, tx, ty } })
+            } else if kind == "TRAIN" {
+                if toks.len() != 5u64 { fail ReplayError { line: line_no, msg: "TRAIN expects: C <tick> TRAIN <building_id> <KIND>" } }
+                let bid = parse_u32_at(toks[3], line_no)?
+                let uk = parse_unit_kind_at(toks[4], line_no)?
+                r.commands.push(TimedCommand { tick, cmd: GameCommand.Train { building_id: bid, kind: uk } })
+            } else {
+                fail ReplayError { line: line_no, msg: "unknown command '${kind}'" }
+            }
+        } else if op == "H" {
+            if toks.len() != 3u64 { fail ReplayError { line: line_no, msg: "H expects: H <tick> <hash>" } }
+            let tick = parse_u64_at(toks[1], line_no)?
+            let hv = parse_u64_at(toks[2], line_no)?
+            r.hashes.push(HashCheckpoint { tick, hash: hv })
+        } else if op == "END" {
+            if toks.len() != 3u64 { fail ReplayError { line: line_no, msg: "END expects: END <ticks> <P|E|NONE>" } }
+            r.end_ticks = parse_u64_at(toks[1], line_no)?
+            if toks[2] == "NONE" { r.end_winner = .None }
+            else if toks[2] == "P" { r.end_winner = .Some(Faction.Player) }
+            else if toks[2] == "E" { r.end_winner = .Some(Faction.Enemy) }
+            else { fail ReplayError { line: line_no, msg: "invalid winner '${toks[2]}'" } }
+            r.has_end = true
+        } else {
+            fail ReplayError { line: line_no, msg: "unknown directive '${op}'" }
+        }
+    }
+
+    if !saw_magic {
+        fail ReplayError { line: 1u64, msg: "empty replay file (missing PINCER_REPLAY header)" }
+    }
+    r
+}
+
+pub fn replay_target_ticks(r: Replay) -> u64 {
+    if r.has_end {
+        return r.end_ticks
+    }
+    if !r.hashes.is_empty() {
+        return r.hashes[r.hashes.len() - 1u64].tick + 1u64
+    }
+    if !r.commands.is_empty() {
+        return r.commands[r.commands.len() - 1u64].tick + 1u64
+    }
+    0u64
+}
+
+/// Replays `r` headlessly using ONLY recorded commands and verifies every `H` checkpoint.
+/// Returns `Mismatch` on the exact first tick whose state hash differs.
+pub fn replay_verify_headless(r: Replay) -> ReplayVerifyResult {
+    let g = demo_new(r.seed)
+    let total_ticks = replay_target_ticks(r)
+    let cmd_ix: u64 = 0u64
+    let hash_ix: u64 = 0u64
+    let tick_cmds: Vec<GameCommand> = []
+    let checked: u64 = 0u64
+
+    for tick in 0u64..total_ticks {
+        tick_cmds.clear()
+        while cmd_ix < r.commands.len() && r.commands[cmd_ix].tick == tick {
+            tick_cmds.push(r.commands[cmd_ix].cmd)
+            cmd_ix += 1u64
+        }
+        game_step(mut g, tick_cmds.view_of())
+        let h = game_hash(g)
+
+        while hash_ix < r.hashes.len() && r.hashes[hash_ix].tick == tick {
+            let expected = r.hashes[hash_ix].hash
+            if expected != h {
+                return ReplayVerifyResult.Mismatch { tick, expected, actual: h }
+            }
+            checked += 1u64
+            hash_ix += 1u64
+        }
+    }
+
+    ReplayVerifyResult.Ok {
+        ticks: total_ticks
+        checkpoints: checked
+        final_hash: game_hash(g)
+    }
+}

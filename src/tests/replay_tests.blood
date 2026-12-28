@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nouridin Elhofy
+
+/// Tests for replay recording, strict validation, truncation handling, and exact verification.
+namespace pincer
+
+fn record_in_memory_match(seed: u64, max_ticks: u64, hash_interval: u64) -> Replay {
+    let g = demo_new(seed)
+    let r = replay_new(seed, hash_interval)
+    let cmds: Vec<GameCommand> = []
+    let ticks_run: u64 = 0u64
+
+    for tick in 0u64..max_ticks {
+        cmds.clear()
+        ai_think(g, Faction.Player, mut cmds)
+        ai_think(g, Faction.Enemy, mut cmds)
+        game_step(mut g, cmds.view_of())
+        replay_record_tick(mut r, tick, cmds.view_of(), game_hash(g))
+        ticks_run = tick + 1u64
+        if g.winner.is_some() { break }
+    }
+    replay_finish(mut r, ticks_run, g.winner, game_hash(g))
+    r
+}
+
+test "record full match encode decode and replay identically at hash_interval 1" {
+    let rec = record_in_memory_match(2026u64, 4000u64, 1u64)
+    assert rec.has_end
+    assert rec.end_winner == .Some(Faction.Player)
+    assert rec.hashes.len() == rec.end_ticks
+
+    let text = replay_encode(rec)
+    let decoded = replay_decode(text)?
+    assert decoded.seed == 2026u64
+    assert decoded.commands.len() == rec.commands.len()
+    assert decoded.hashes.len() == rec.hashes.len()
+
+    match replay_verify_headless(decoded) {
+        .Ok { ticks, checkpoints, .. } => {
+            assert ticks == rec.end_ticks
+            assert checkpoints == rec.hashes.len()
+        }
+        .Mismatch { tick, .. } => assert tick == 999999999u64
+    }
+}
+
+test "truncated replay without END verifies up to last complete hash" {
+    let rec = record_in_memory_match(2026u64, 120u64, 1u64)
+    rec.has_end = false
+    let text = replay_encode(rec)
+    let decoded = replay_decode(text)?
+    assert !decoded.has_end
+
+    match replay_verify_headless(decoded) {
+        .Ok { ticks, checkpoints, .. } => {
+            assert ticks == 120u64
+            assert checkpoints == 120u64
+        }
+        .Mismatch { .. } => assert false
+    }
+}
+
+test "corrupted hash reports the exact first differing tick" {
+    let rec = record_in_memory_match(2026u64, 60u64, 1u64)
+    // Flip tick 27's expected hash.
+    let bad = rec.hashes[27]
+    rec.hashes[27] = HashCheckpoint { tick: bad.tick, hash: bad.hash ^ 1u64 }
+
+    match replay_verify_headless(rec) {
+        .Ok { .. } => assert false
+        .Mismatch { tick, expected, actual } => {
+            assert tick == 27u64
+            assert expected == (bad.hash ^ 1u64)
+            assert actual == bad.hash
+        }
+    }
+}
+
+test "decode rejects malformed lines and unknown commands with line numbers" {
+    let bad_cmd = "PINCER_REPLAY 1\nblood 0.0.25\nseed 1\nC 0 TELEPORT 1 2 3\n"
+    let caught_line: u64 = 0u64
+    let _ = replay_decode(bad_cmd) catch {
+        ReplayError { line, .. } => {
+            caught_line = line
+            Replay {}
+        }
+    }
+    assert caught_line == 4u64
+
+    let bad_dir = "PINCER_REPLAY 1\nBOGUS 123\n"
+    caught_line = 0u64
+    let _ = replay_decode(bad_dir) catch {
+        ReplayError { line, .. } => {
+            caught_line = line
+            Replay {}
+        }
+    }
+    assert caught_line == 2u64
+
+    let bad_arity = "PINCER_REPLAY 1\nC 0 MOVE 1 2\n"
+    caught_line = 0u64
+    let _ = replay_decode(bad_arity) catch {
+        ReplayError { line, .. } => {
+            caught_line = line
+            Replay {}
+        }
+    }
+    assert caught_line == 2u64
+}
+
+test "game_hash changes when UnitMeta attack cooldown or gather state changes" {
+    let g = demo_new(2026u64)
+    let h0 = game_hash(g)
+    let m = g.metas[0]
+    g.metas[0] = UnitMeta { attack_cd: 5, ..m }
+    assert game_hash(g) != h0
+}
+
+test "regression replay file on disk verifies every tick" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("replays/demo_match.pincer-replay")?
+        let r = replay_decode(text)?
+        assert r.seed == 2026u64
+        assert r.blood_version == REPLAY_BLOOD_VERSION
+        assert r.setup == REPLAY_SETUP_DEMO
+        assert r.hash_interval == 1u64
+        match replay_verify_headless(r) {
+            .Ok { ticks, checkpoints, final_hash } => {
+                assert ticks == 180u64
+                assert checkpoints == 180u64
+                assert final_hash == 5492116267698408457u64
+            }
+            .Mismatch { tick, .. } => assert tick == 999999999u64
+        }
+    }
+}

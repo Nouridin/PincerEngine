@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nouridin Elhofy
+
+/// 2D orthographic camera for panning and zooming over the tile grid.
+/// Coordinates: world space is in tile units (1.0 == 1 tile == FX_SCALE sub-units).
+namespace pincer
+
+pub const CAM_MIN_ZOOM: f32 = 8.0
+pub const CAM_MAX_ZOOM: f32 = 96.0
+pub const CAM_DEFAULT_ZOOM: f32 = 32.0
+
+@derive(Copy, std.Eq)
+pub struct TileBounds {
+    x0: i64
+    y0: i64
+    x1: i64
+    y1: i64
+}
+
+@derive(Copy)
+pub struct Camera {
+    /// World tile coordinates at the top-left corner of the viewport.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// Pixels per tile.
+    zoom: f32 = CAM_DEFAULT_ZOOM
+    /// Viewport size in logical pixels/points.
+    vw: f32 = 1280.0
+    vh: f32 = 720.0
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn camera_new(vw: f32, vh: f32) -> Camera {
+    Camera { x: 0.0, y: 0.0, zoom: CAM_DEFAULT_ZOOM, vw, vh }
+}
+
+pub fn camera_pan_screen(mut cam: Camera, dx_px: f32, dy_px: f32, map_w: i64, map_h: i64) {
+    if cam.zoom <= 0.0 { return }
+    cam.x += dx_px / cam.zoom
+    cam.y += dy_px / cam.zoom
+    camera_clamp(mut cam, map_w, map_h)
+}
+
+pub fn camera_pan_world(mut cam: Camera, dx_tiles: f32, dy_tiles: f32, map_w: i64, map_h: i64) {
+    cam.x += dx_tiles
+    cam.y += dy_tiles
+    camera_clamp(mut cam, map_w, map_h)
+}
+
+/// Keeps the camera within reasonable bounds relative to the map.
+pub fn camera_clamp(mut cam: Camera, map_w: i64, map_h: i64) {
+    let max_x = map_w.to_f32()
+    let max_y = map_h.to_f32()
+    cam.x = clamp_f32(cam.x, -4.0, max_x)
+    cam.y = clamp_f32(cam.y, -4.0, max_y)
+}
+
+pub fn camera_screen_to_world(cam: Camera, sx: f32, sy: f32) -> (f32, f32) {
+    let wx = cam.x + sx / cam.zoom
+    let wy = cam.y + sy / cam.zoom
+    (wx, wy)
+}
+
+pub fn camera_world_to_screen(cam: Camera, wx: f32, wy: f32) -> (f32, f32) {
+    let sx = (wx - cam.x) * cam.zoom
+    let sy = (wy - cam.y) * cam.zoom
+    (sx, sy)
+}
+
+pub fn camera_screen_to_subtile(cam: Camera, sx: f32, sy: f32) -> Vec2i {
+    let (wx, wy) = camera_screen_to_world(cam, sx, sy)
+    let scale = FX_SCALE.to_f32()
+    Vec2i {
+        x: (wx * scale).to_i64()
+        y: (wy * scale).to_i64()
+    }
+}
+
+/// Zooms while keeping the world point under `(sx, sy)` stationary on screen.
+pub fn camera_zoom_at(mut cam: Camera, sx: f32, sy: f32, factor: f32, map_w: i64, map_h: i64) {
+    if factor <= 0.0 { return }
+    let (wx_before, wy_before) = camera_screen_to_world(cam, sx, sy)
+    cam.zoom = clamp_f32(cam.zoom * factor, CAM_MIN_ZOOM, CAM_MAX_ZOOM)
+    cam.x = wx_before - sx / cam.zoom
+    cam.y = wy_before - sy / cam.zoom
+    camera_clamp(mut cam, map_w, map_h)
+}
+
+/// Returns inclusive visible tile bounds `[x0..=x1, y0..=y1]` clamped to `[0, map_w) x [0, map_h)`.
+pub fn camera_visible_tiles(cam: Camera, map_w: i64, map_h: i64) -> TileBounds {
+    if map_w <= 0 || map_h <= 0 || cam.zoom <= 0.0 {
+        return TileBounds { x0: 0, y0: 0, x1: -1, y1: -1 }
+    }
+    let (wx0, wy0) = camera_screen_to_world(cam, 0.0, 0.0)
+    let (wx1, wy1) = camera_screen_to_world(cam, cam.vw, cam.vh)
+
+    let x0 = wx0.to_i64()
+    let y0 = wy0.to_i64()
+    let x1 = wx1.to_i64()
+    let y1 = wy1.to_i64()
+
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 >= map_w { x1 = map_w - 1 }
+    if y1 >= map_h { y1 = map_h - 1 }
+
+    TileBounds { x0, y0, x1, y1 }
+}
