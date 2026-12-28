@@ -21,15 +21,70 @@ pub enum OrderMode {
 pub struct InputController {
     mode: OrderMode = OrderMode.Select
     dragging: bool = false
+    minimap_dragging: bool = false
     drag_start_x: f32 = 0.0
     drag_start_y: f32 = 0.0
     drag_cur_x: f32 = 0.0
     drag_cur_y: f32 = 0.0
     selected: Vec<u32> = []
+    /// Control groups 1..9 (indexed 0..8), purely UI/input state outside the sim.
+    groups: Vec<Vec<u32>> = []
 }
 
 pub fn controller_new() -> InputController {
-    InputController {}
+    let groups: Vec<Vec<u32>> = []
+    for _ in 0..9 {
+        groups.push([])
+    }
+    InputController { groups }
+}
+
+pub fn controller_assign_group(mut ctrl: InputController, slot: u64) {
+    if slot >= 9u64 || ctrl.groups.len() < 9u64 { return }
+    ctrl.groups[slot] = ctrl.selected.clone()
+}
+
+pub fn controller_recall_group(mut ctrl: InputController, slot: u64, w: World) -> u64 {
+    if slot >= 9u64 || ctrl.groups.len() < 9u64 { return 0u64 }
+    let alive: Vec<u32> = []
+    for id in ctrl.groups[slot] {
+        if world_find_unit_index(w, id).is_some() {
+            alive.push(id)
+        }
+    }
+    ctrl.groups[slot] = alive.clone()
+    ctrl.selected = move alive
+    ctrl.selected.len()
+}
+
+pub fn minimap_rect_for_viewport(vw: f32, vh: f32, map_w: i64, map_h: i64) -> Rect2f {
+    let max_w: f32 = 200.0
+    let max_h: f32 = 150.0
+    let pad: f32 = 12.0
+    if map_w <= 0 || map_h <= 0 {
+        return rect2f_new(vw - max_w - pad, vh - max_h - pad, max_w, max_h)
+    }
+    let mw = map_w.to_f32()
+    let mh = map_h.to_f32()
+    let sx = max_w / mw
+    let sy = max_h / mh
+    let s = if sx < sy { sx } else { sy }
+    let rw = mw * s
+    let rh = mh * s
+    rect2f_new(vw - rw - pad, vh - rh - pad, rw, rh)
+}
+
+pub fn minimap_jump_camera(mut cam: Camera, mm: Rect2f, px: f32, py: f32, map_w: i64, map_h: i64) {
+    if mm.w <= 0.0 || mm.h <= 0.0 { return }
+    let u = (px - mm.x) / mm.w
+    let v = (py - mm.y) / mm.h
+    let cu = if u < 0.0 { 0.0 } else if u > 1.0 { 1.0 } else { u }
+    let cv = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    let wx = cu * map_w.to_f32()
+    let wy = cv * map_h.to_f32()
+    cam.x = wx - (cam.vw * 0.5) / cam.zoom
+    cam.y = wy - (cam.vh * 0.5) / cam.zoom
+    camera_clamp(mut cam, map_w, map_h)
 }
 
 pub fn controller_is_selected(ctrl: InputController, unit_id: u32) -> bool {
@@ -166,6 +221,28 @@ pub fn emit_formation_move(ctrl: InputController, center: Vec2i, mut out_cmds: V
         let ox = col * FORMATION_SPACING - half_w
         let oy = row * FORMATION_SPACING - half_h
         out_cmds.push(Command.Move {
+            unit_id: ctrl.selected[i]
+            dest: Vec2i { x: center.x + ox, y: center.y + oy }
+        })
+    }
+}
+
+/// Emits one `Command.MoveQueued` per selected unit in a deterministic square grid formation.
+pub fn emit_formation_move_queued(ctrl: InputController, center: Vec2i, mut out_cmds: Vec<Command>) {
+    let n = ctrl.selected.len()
+    if n == 0u64 { return }
+    let cols = isqrt(n.to_i64())
+    if cols * cols < n.to_i64() { cols += 1 }
+    let rows = (n.to_i64() + cols - 1) / cols
+    let half_w = ((cols - 1) * FORMATION_SPACING) / 2
+    let half_h = ((rows - 1) * FORMATION_SPACING) / 2
+
+    for i in 0..n {
+        let col = i.to_i64() % cols
+        let row = i.to_i64() / cols
+        let ox = col * FORMATION_SPACING - half_w
+        let oy = row * FORMATION_SPACING - half_h
+        out_cmds.push(Command.MoveQueued {
             unit_id: ctrl.selected[i]
             dest: Vec2i { x: center.x + ox, y: center.y + oy }
         })
