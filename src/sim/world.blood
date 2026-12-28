@@ -1,0 +1,287 @@
+/// Fixed-timestep deterministic simulation World.
+/// Zero dependencies on UI, rendering, clock, or I/O.
+namespace pincer
+
+pub struct World {
+    tick: u64 = 0u64
+    rng: Rng
+    map_w: i64
+    map_h: i64
+    map: TileMap
+    flow_cache: FlowCache
+    next_unit_id: u32 = 1u32
+    units: Vec<Unit> = []
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn world_max_x(w: World) -> i64 {
+    if w.map_w > 0 { w.map_w * FX_SCALE - 1 } else { 0 }
+}
+
+pub fn world_max_y(w: World) -> i64 {
+    if w.map_h > 0 { w.map_h * FX_SCALE - 1 } else { 0 }
+}
+
+pub fn world_new(seed: u64, map_w: i64, map_h: i64) -> World {
+    World {
+        tick: 0u64
+        rng: rng_new(seed)
+        map_w
+        map_h
+        map: tilemap_new(map_w, map_h)
+        flow_cache: flow_cache_new()
+        next_unit_id: 1u32
+        units: []
+    }
+}
+
+fn world_clamp_pos(w: World, p: Vec2i) -> Vec2i {
+    Vec2i {
+        x: clamp_i64(p.x, 0, world_max_x(w))
+        y: clamp_i64(p.y, 0, world_max_y(w))
+    }
+}
+
+fn world_find_unit_index(w: World, unit_id: u32) -> Option<u64> {
+    for i in 0..w.units.len() {
+        if w.units[i].id == unit_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn world_spawn_unit(mut w: World, faction: Faction, kind: UnitKind, pos: Vec2i) -> u32 {
+    let id = w.next_unit_id
+    w.next_unit_id += 1u32
+    let clamped = world_clamp_pos(w, pos)
+    let hp = unit_max_hp(kind)
+    w.units.push(Unit {
+        id
+        faction
+        kind
+        pos: clamped
+        target: .None
+        hp
+        max_hp: hp
+        speed: unit_speed(kind)
+    })
+    id
+}
+
+pub fn world_apply_command(mut w: World, cmd: Command) {
+    match cmd {
+        .Move { unit_id, dest } => {
+            if world_find_unit_index(w, unit_id) is .Some(ix) {
+                let clamped = world_clamp_pos(w, dest)
+                let u = w.units[ix]
+                w.units[ix] = Unit { target: .Some(clamped), ..u }
+            }
+        }
+        .Stop { unit_id } => {
+            if world_find_unit_index(w, unit_id) is .Some(ix) {
+                let u = w.units[ix]
+                w.units[ix] = Unit { target: .None, ..u }
+            }
+        }
+        .SpawnUnit { faction, kind, pos } => {
+            let _ = world_spawn_unit(mut w, faction, kind, pos)
+        }
+    }
+}
+
+pub const UNIT_RADIUS: i64 = 96
+pub const UNIT_SEP_DIST: i64 = UNIT_RADIUS * 2
+pub const UNIT_SEP_DIST_SQ: i64 = UNIT_SEP_DIST * UNIT_SEP_DIST
+pub const ARRIVE_CROWD_DIST_SQ: i64 = (FX_SCALE * 3 / 2) * (FX_SCALE * 3 / 2)
+
+fn try_move_unit_pos(m: TileMap, old_pos: Vec2i, nx: i64, ny: i64, max_x: i64, max_y: i64) -> Vec2i {
+    let cx = clamp_i64(nx, 0, max_x)
+    let cy = clamp_i64(ny, 0, max_y)
+    if tilemap_is_walkable(m, tile_of_subtile(cx), tile_of_subtile(cy)) {
+        return Vec2i { x: cx, y: cy }
+    }
+    // Slide along X or Y axis if diagonal step hits a wall.
+    if tilemap_is_walkable(m, tile_of_subtile(cx), tile_of_subtile(old_pos.y)) {
+        return Vec2i { x: cx, y: old_pos.y }
+    }
+    if tilemap_is_walkable(m, tile_of_subtile(old_pos.x), tile_of_subtile(cy)) {
+        return Vec2i { x: old_pos.x, y: cy }
+    }
+    old_pos
+}
+
+/// Advances the simulation by exactly one fixed timestep (1 / SIM_TICK_HZ seconds).
+pub fn world_step(mut w: World, cmds: [Command]) {
+    // 1. Apply commands in exact received order.
+    for cmd in cmds {
+        world_apply_command(mut w, cmd)
+    }
+
+    // 2. Steer units in stable ascending ID order (line-of-sight or cached BFS flow field).
+    let max_x = world_max_x(w)
+    let max_y = world_max_y(w)
+    let n = w.units.len()
+
+    for i in 0..n {
+        let u = w.units[i]
+        let .Some(dest) = u.target else { continue }
+        let dx_goal = dest.x - u.pos.x
+        let dy_goal = dest.y - u.pos.y
+        let dist_goal_sq = dx_goal * dx_goal + dy_goal * dy_goal
+        let spd = u.speed
+
+        if dist_goal_sq <= spd * spd {
+            let final_pos = try_move_unit_pos(w.map, u.pos, dest.x, dest.y, max_x, max_y)
+            w.units[i] = Unit { pos: final_pos, target: .None, ..u }
+            continue
+        }
+
+        let steer_to = dest
+        if !line_of_sight_clear(w.map, u.pos, dest) {
+            let gx = tile_of_subtile(dest.x)
+            let gy = tile_of_subtile(dest.y)
+            let fix = flow_cache_get_or_build(mut w.flow_cache, w.map, gx, gy)
+            let utx = tile_of_subtile(u.pos.x)
+            let uty = tile_of_subtile(u.pos.y)
+            if flow_next_waypoint(w.flow_cache.fields[fix], w.map, utx, uty) is .Some(wp) {
+                steer_to = wp
+            }
+        }
+
+        let dx = steer_to.x - u.pos.x
+        let dy = steer_to.y - u.pos.y
+        let dist_sq = dx * dx + dy * dy
+        if dist_sq > 0 {
+            let dist = isqrt(dist_sq)
+            if dist > 0 {
+                let nx = u.pos.x + (dx * spd) / dist
+                let ny = u.pos.y + (dy * spd) / dist
+                let moved = try_move_unit_pos(w.map, u.pos, nx, ny, max_x, max_y)
+                w.units[i] = Unit { pos: moved, ..u }
+            }
+        }
+    }
+
+    // 3. Deterministic O(N) spatial-grid separation (only when >1 unit exists).
+    if n > 1u64 && w.map_w > 0 && w.map_h > 0 {
+        let cell_count = (w.map_w * w.map_h).to_u64()
+        let head: Vec<i32> = Vec.filled<i32>(cell_count, -1)
+        let next_in_cell: Vec<i32> = Vec.filled<i32>(n, -1)
+
+        for i in 0..n {
+            let tx = tile_of_subtile(w.units[i].pos.x)
+            let ty = tile_of_subtile(w.units[i].pos.y)
+            let cix = (ty * w.map_w + tx).to_u64()
+            next_in_cell[i] = head[cix]
+            head[cix] = i.to_i32()
+        }
+
+        let sep_dx: Vec<i64> = Vec.filled<i64>(n, 0)
+        let sep_dy: Vec<i64> = Vec.filled<i64>(n, 0)
+
+        for i in 0..n {
+            let u = w.units[i]
+            let utx = tile_of_subtile(u.pos.x)
+            let uty = tile_of_subtile(u.pos.y)
+
+            let oy: i64 = -1
+            while oy <= 1 {
+                let ny = uty + oy
+                if ny >= 0 && ny < w.map_h {
+                    let ox: i64 = -1
+                    while ox <= 1 {
+                        let nx = utx + ox
+                        if nx >= 0 && nx < w.map_w {
+                            let cix = (ny * w.map_w + nx).to_u64()
+                            let j = head[cix]
+                            while j >= 0 {
+                                let ju = j.to_u64()
+                                if ju != i {
+                                    let v = w.units[ju]
+                                    let rx = u.pos.x - v.pos.x
+                                    let ry = u.pos.y - v.pos.y
+                                    let d2 = rx * rx + ry * ry
+                                    if d2 < UNIT_SEP_DIST_SQ {
+                                        if d2 == 0 {
+                                            // Deterministic tie-break when two units share the exact coordinate.
+                                            let dir = if u.id < v.id { -1 } else { 1 }
+                                            sep_dx[i] += dir * 6
+                                        } else {
+                                            let d = isqrt(d2)
+                                            let overlap = UNIT_SEP_DIST - d
+                                            let push = overlap / 6
+                                            if push > 12 { push = 12 }
+                                            if push > 0 {
+                                                sep_dx[i] += (rx * push) / d
+                                                sep_dy[i] += (ry * push) / d
+                                            }
+                                        }
+                                    }
+                                }
+                                j = next_in_cell[ju]
+                            }
+                        }
+                        ox += 1
+                    }
+                }
+                oy += 1
+            }
+        }
+
+        for i in 0..n {
+            let pdx = clamp_i64(sep_dx[i], -12, 12)
+            let pdy = clamp_i64(sep_dy[i], -12, 12)
+            if pdx != 0 || pdy != 0 {
+                let u = w.units[i]
+                // Dampen separation for idle units so crowded destinations settle stably.
+                let scale_div = if u.target.is_none() { 2 } else { 1 }
+                let mx = pdx / scale_div
+                let my = pdy / scale_div
+                if mx != 0 || my != 0 {
+                    let moved = try_move_unit_pos(w.map, u.pos, u.pos.x + mx, u.pos.y + my, max_x, max_y)
+                    w.units[i] = Unit { pos: moved, ..u }
+                }
+            }
+        }
+    }
+
+    // 4. Advance tick counter.
+    w.tick += 1u64
+}
+
+/// Computes a deterministic 64-bit hash over the complete simulation state.
+pub fn world_hash(w: World) -> u64 {
+    let h = hasher_new()
+    hash_u64(mut h, w.tick)
+    hash_u64(mut h, w.rng.state)
+    hash_i64(mut h, w.map_w)
+    hash_i64(mut h, w.map_h)
+    hash_tilemap(mut h, w.map)
+    hash_u32(mut h, w.next_unit_id)
+    hash_u64(mut h, w.units.len())
+
+    for u in w.units {
+        hash_u32(mut h, u.id)
+        hash_u64(mut h, faction_code(u.faction))
+        hash_u64(mut h, unit_kind_code(u.kind))
+        hash_i64(mut h, u.pos.x)
+        hash_i64(mut h, u.pos.y)
+        match u.target {
+            .None => hash_bool(mut h, false)
+            .Some(t) => {
+                hash_bool(mut h, true)
+                hash_i64(mut h, t.x)
+                hash_i64(mut h, t.y)
+            }
+        }
+        hash_i64(mut h, u.hp)
+        hash_i64(mut h, u.max_hp)
+        hash_i64(mut h, u.speed)
+    }
+
+    h.value
+}

@@ -1,0 +1,89 @@
+/// Headless tests for Milestone 4: box-select, selection overlay, and formation move orders.
+namespace pincer
+
+test "box-select selects only player units inside drag rectangle" {
+    let w = world_new(1u64, 32, 32)
+    let u1 = world_spawn_unit(mut w, .Player, .Worker, vec2i_new(2 * FX_SCALE, 2 * FX_SCALE))
+    let u2 = world_spawn_unit(mut w, .Player, .Soldier, vec2i_new(3 * FX_SCALE, 3 * FX_SCALE))
+    let u_far = world_spawn_unit(mut w, .Player, .Soldier, vec2i_new(15 * FX_SCALE, 15 * FX_SCALE))
+    let u_enemy = world_spawn_unit(mut w, .Enemy, .Soldier, vec2i_new(2 * FX_SCALE + 64, 2 * FX_SCALE + 64))
+
+    let cam = camera_new(800.0, 600.0) // zoom = 32 px/tile
+    let ctrl = controller_new()
+    let cmds: Vec<Command> = []
+
+    // Drag across tiles (1,1) -> (5,5) in screen coords (32,32) -> (160,160).
+    controller_on_pointer_down(mut ctrl, 160.0, 160.0)
+    controller_on_pointer_move(mut ctrl, 32.0, 32.0)
+    assert controller_selection_box(ctrl).is_some()
+    controller_on_pointer_up(mut ctrl, 32.0, 32.0, false, cam, w, mut cmds)
+
+    assert controller_is_selected(ctrl, u1)
+    assert controller_is_selected(ctrl, u2)
+    assert !controller_is_selected(ctrl, u_far)
+    assert !controller_is_selected(ctrl, u_enemy)
+    assert ctrl.selected.len() == 2u64
+    assert cmds.is_empty()
+}
+
+test "move order emits deterministic formation commands and moves selected units" {
+    let w = world_new(2u64, 32, 32)
+    let u1 = world_spawn_unit(mut w, .Player, .Worker, vec2i_new(2 * FX_SCALE, 2 * FX_SCALE))
+    let u2 = world_spawn_unit(mut w, .Player, .Soldier, vec2i_new(3 * FX_SCALE, 2 * FX_SCALE))
+    let cam = camera_new(800.0, 600.0)
+    let ctrl = controller_new()
+    let cmds: Vec<Command> = []
+
+    // Select both units.
+    controller_on_pointer_down(mut ctrl, 32.0, 32.0)
+    controller_on_pointer_up(mut ctrl, 128.0, 128.0, false, cam, w, mut cmds)
+    assert ctrl.selected.len() == 2u64
+
+    // Toggle Move mode with 'M' (109) and click tile (10, 10) -> screen (320, 320).
+    controller_on_key(mut ctrl, mut cam, KeyInput.Char { ch: 109u32 }, 32, 32, mut cmds)
+    assert ctrl.mode == OrderMode.Move
+    controller_on_pointer_down(mut ctrl, 320.0, 320.0)
+    controller_on_pointer_up(mut ctrl, 320.0, 320.0, false, cam, w, mut cmds)
+    assert cmds.len() == 2u64
+
+    // Apply emitted commands to the sim and step forward until units arrive.
+    world_step(mut w, cmds.view_of())
+    let empty: Vec<Command> = []
+    for _ in 0..200 {
+        world_step(mut w, empty.view_of())
+    }
+
+    assert w.units[0].id == u1
+    assert w.units[1].id == u2
+    assert w.units[0].target.is_none()
+    assert w.units[1].target.is_none()
+    // Formation places them side-by-side rather than stacked on the exact same pixel.
+    assert w.units[0].pos.x != w.units[1].pos.x || w.units[0].pos.y != w.units[1].pos.y
+}
+
+test "stop key emits stop commands and selection box renders" {
+    let w = world_new(3u64, 16, 16)
+    let _ = world_spawn_unit(mut w, .Player, .Soldier, vec2i_new(2 * FX_SCALE, 2 * FX_SCALE))
+    let cam = camera_new(320.0, 240.0)
+    let ctrl = controller_new()
+    let cmds: Vec<Command> = []
+
+    controller_on_pointer_down(mut ctrl, 20.0, 20.0)
+    controller_on_pointer_up(mut ctrl, 120.0, 120.0, false, cam, w, mut cmds)
+    assert ctrl.selected.len() == 1u64
+
+    // Active drag includes selection box in render snapshot.
+    controller_on_pointer_down(mut ctrl, 10.0, 10.0)
+    controller_on_pointer_move(mut ctrl, 90.0, 80.0)
+    let frame = render_snapshot_with_ctrl(w, cam, ctrl)
+    assert frame.selection_box.is_some()
+    assert count_visible_draw_items(frame) > 0
+
+    // 'S' (115) emits Stop command.
+    controller_on_key(mut ctrl, mut cam, KeyInput.Char { ch: 115u32 }, 16, 16, mut cmds)
+    assert cmds.len() == 1u64
+    match cmds[0] {
+        .Stop { unit_id } => assert unit_id == 1u32
+        _ => assert false
+    }
+}

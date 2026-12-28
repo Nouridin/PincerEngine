@@ -1,0 +1,63 @@
+/// Backend-independent render snapshot and culling stats for PincerEngine.
+namespace pincer
+
+pub struct RenderFrame {
+    world_w: i64
+    world_h: i64
+    cam: Camera
+    tiles: Vec<TileKind>
+    units: Vec<Unit>
+    selected: Vec<u32> = []
+    selection_box: Option<Rect2f> = .None
+    tick: u64
+}
+
+pub fn render_snapshot(w: World, cam: Camera) -> RenderFrame {
+    RenderFrame {
+        world_w: w.map.w
+        world_h: w.map.h
+        cam
+        tiles: w.map.tiles.clone()
+        units: w.units.clone()
+        selected: []
+        selection_box: .None
+        tick: w.tick
+    }
+}
+
+pub fn render_snapshot_with_ctrl(w: World, cam: Camera, ctrl: InputController) -> RenderFrame {
+    RenderFrame {
+        world_w: w.map.w
+        world_h: w.map.h
+        cam
+        tiles: w.map.tiles.clone()
+        units: w.units.clone()
+        selected: ctrl.selected.clone()
+        selection_box: controller_selection_box(ctrl)
+        tick: w.tick
+    }
+}
+
+/// Counts visible culled tiles + visible units + optional selection box.
+pub fn count_visible_draw_items(f: RenderFrame) -> u64 {
+    let bounds = camera_visible_tiles(f.cam, f.world_w, f.world_h)
+    let tile_count: u64 = 0u64
+    if bounds.x1 >= bounds.x0 && bounds.y1 >= bounds.y0 {
+        tile_count = ((bounds.x1 - bounds.x0 + 1) * (bounds.y1 - bounds.y0 + 1)).to_u64()
+    }
+    let scale = FX_SCALE.to_f32()
+    let unit_px = f.cam.zoom * 0.6
+    if unit_px < 4.0 { unit_px = 4.0 }
+    let half = unit_px * 0.5
+    let unit_count: u64 = 0u64
+    for u in f.units {
+        let wx = u.pos.x.to_f32() / scale
+        let wy = u.pos.y.to_f32() / scale
+        let (sx, sy) = camera_world_to_screen(f.cam, wx, wy)
+        if sx + half >= 0.0 && sx - half <= f.cam.vw && sy + half >= 0.0 && sy - half <= f.cam.vh {
+            unit_count += 1u64
+        }
+    }
+    let box_count: u64 = if f.selection_box.is_some() { 1u64 } else { 0u64 }
+    tile_count + unit_count + box_count
+}

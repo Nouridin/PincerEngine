@@ -1,0 +1,69 @@
+/// Headless tests for Milestone 3: TileMap, Camera pan/zoom, and culled rendering.
+namespace pincer
+
+fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { 0.0 - d } else { d }
+    ad <= eps
+}
+
+test "tilemap bounds walkability and world hash" {
+    let wa = world_new(1u64, 16, 16)
+    let wb = world_new(1u64, 16, 16)
+    assert tilemap_is_walkable(wa.map, 4, 4)
+    assert !tilemap_is_walkable(wa.map, -1, 0)
+    assert !tilemap_is_walkable(wa.map, 16, 0)
+    assert world_hash(wa) == world_hash(wb)
+
+    tilemap_fill_rect(mut wa.map, 5, 5, 7, 6, TileKind.Wall)
+    assert !tilemap_is_walkable(wa.map, 6, 5)
+    assert tilemap_is_walkable(wa.map, 8, 5)
+    assert world_hash(wa) != world_hash(wb)
+}
+
+test "camera screen-world roundtrip and cursor-anchored zoom" {
+    let cam = camera_new(800.0, 600.0)
+    let (wx, wy) = camera_screen_to_world(cam, 320.0, 240.0)
+    let (sx, sy) = camera_world_to_screen(cam, wx, wy)
+    assert approx_eq(sx, 320.0, 0.001)
+    assert approx_eq(sy, 240.0, 0.001)
+
+    // Zooming at cursor (320, 240) must keep the same world tile under (320, 240).
+    let (wx_before, wy_before) = camera_screen_to_world(cam, 320.0, 240.0)
+    camera_zoom_at(mut cam, 320.0, 240.0, 2.0, 64, 64)
+    assert approx_eq(cam.zoom, CAM_DEFAULT_ZOOM * 2.0, 0.001)
+    let (wx_after, wy_after) = camera_screen_to_world(cam, 320.0, 240.0)
+    assert approx_eq(wx_before, wx_after, 0.001)
+    assert approx_eq(wy_before, wy_after, 0.001)
+
+    // Zoom clamps at min and max.
+    camera_zoom_at(mut cam, 0.0, 0.0, 100.0, 64, 64)
+    assert cam.zoom == CAM_MAX_ZOOM
+    camera_zoom_at(mut cam, 0.0, 0.0, 0.001, 64, 64)
+    assert cam.zoom == CAM_MIN_ZOOM
+}
+
+test "camera pan shifts visible tile bounds and culls off-screen tiles" {
+    let w = world_new(5u64, 64, 64)
+    tilemap_fill_rect(mut w.map, 10, 10, 12, 12, TileKind.Wall)
+    let _ = world_spawn_unit(mut w, .Player, .Soldier, vec2i_new(4 * FX_SCALE, 4 * FX_SCALE))
+
+    let cam = camera_new(320.0, 240.0)
+    let frame_far = render_snapshot(w, cam)
+    let count_default = count_visible_draw_items(frame_far)
+    assert count_default > 0
+    // Full 64x64 map is 4096 tiles; culling must draw far fewer.
+    assert count_default < 300
+
+    // Zoom in 2x -> strictly fewer visible tiles.
+    camera_zoom_at(mut cam, 0.0, 0.0, 2.0, 64, 64)
+    let frame_zoom = render_snapshot(w, cam)
+    let count_zoomed = count_visible_draw_items(frame_zoom)
+    assert count_zoomed < count_default
+
+    // Panning right moves screen coordinates left.
+    let (before_sx, _) = camera_world_to_screen(cam, 10.0, 10.0)
+    camera_pan_world(mut cam, 3.0, 2.0, 64, 64)
+    let (after_sx, _) = camera_world_to_screen(cam, 10.0, 10.0)
+    assert after_sx < before_sx
+}

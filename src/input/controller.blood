@@ -1,0 +1,202 @@
+/// Input controller: translates pointer/keyboard events + camera into selection state and sim Commands.
+/// Note: `ui.Input.Down`/`Up` in Blood v0.0.25 carry no mouse button field, so:
+///   - Drag (> DRAG_THRESHOLD_PX) box-selects Player units.
+///   - Click in `Select` mode picks a single Player unit (or clears selection).
+///   - Click in `Move` mode (toggled by `M`, or Shift-click) issues formation `Command.Move` orders.
+///   - `S` issues `Command.Stop` for selected units; `Escape` resets to `Select` mode.
+namespace pincer
+
+pub const DRAG_THRESHOLD_PX: f32 = 6.0
+pub const FORMATION_SPACING: i64 = FX_SCALE
+
+@derive(Copy, std.Eq, std.Show)
+pub enum OrderMode {
+    Select
+    Move
+}
+
+pub struct InputController {
+    mode: OrderMode = OrderMode.Select
+    dragging: bool = false
+    drag_start_x: f32 = 0.0
+    drag_start_y: f32 = 0.0
+    drag_cur_x: f32 = 0.0
+    drag_cur_y: f32 = 0.0
+    selected: Vec<u32> = []
+}
+
+pub fn controller_new() -> InputController {
+    InputController {}
+}
+
+pub fn controller_is_selected(ctrl: InputController, unit_id: u32) -> bool {
+    for id in ctrl.selected {
+        if id == unit_id { return true }
+    }
+    false
+}
+
+pub fn controller_selection_box(ctrl: InputController) -> Option<Rect2f> {
+    if !ctrl.dragging { return .None }
+    let x0 = if ctrl.drag_start_x < ctrl.drag_cur_x { ctrl.drag_start_x } else { ctrl.drag_cur_x }
+    let y0 = if ctrl.drag_start_y < ctrl.drag_cur_y { ctrl.drag_start_y } else { ctrl.drag_cur_y }
+    let x1 = if ctrl.drag_start_x > ctrl.drag_cur_x { ctrl.drag_start_x } else { ctrl.drag_cur_x }
+    let y1 = if ctrl.drag_start_y > ctrl.drag_cur_y { ctrl.drag_start_y } else { ctrl.drag_cur_y }
+    let w = x1 - x0
+    let h = y1 - y0
+    if w < DRAG_THRESHOLD_PX && h < DRAG_THRESHOLD_PX {
+        return .None
+    }
+    .Some(rect2f_new(x0, y0, w, h))
+}
+
+fn is_drag_distance(ctrl: InputController) -> bool {
+    let dx = ctrl.drag_cur_x - ctrl.drag_start_x
+    let dy = ctrl.drag_cur_y - ctrl.drag_start_y
+    let adx = if dx < 0.0 { 0.0 - dx } else { dx }
+    let ady = if dy < 0.0 { 0.0 - dy } else { dy }
+    adx >= DRAG_THRESHOLD_PX || ady >= DRAG_THRESHOLD_PX
+}
+
+pub fn controller_on_pointer_down(mut ctrl: InputController, sx: f32, sy: f32) {
+    ctrl.dragging = true
+    ctrl.drag_start_x = sx
+    ctrl.drag_start_y = sy
+    ctrl.drag_cur_x = sx
+    ctrl.drag_cur_y = sy
+}
+
+pub fn controller_on_pointer_move(mut ctrl: InputController, sx: f32, sy: f32) {
+    if ctrl.dragging {
+        ctrl.drag_cur_x = sx
+        ctrl.drag_cur_y = sy
+    }
+}
+
+/// Completes a drag box-select or click/order. Appends any generated Commands to `out_cmds`.
+pub fn controller_on_pointer_up(
+    mut ctrl: InputController
+    sx: f32
+    sy: f32
+    shift: bool
+    cam: Camera
+    w: World
+    mut out_cmds: Vec<Command>
+) {
+    if !ctrl.dragging { return }
+    ctrl.drag_cur_x = sx
+    ctrl.drag_cur_y = sy
+
+    if is_drag_distance(ctrl) {
+        let .Some(box_rect) = controller_selection_box(ctrl) else {
+            ctrl.dragging = false
+            return
+        }
+        ctrl.dragging = false
+        box_select_units(mut ctrl, box_rect, cam, w)
+        return
+    }
+
+    ctrl.dragging = false
+    let do_move = ctrl.mode == OrderMode.Move || shift
+    if do_move && !ctrl.selected.is_empty() {
+        let dest = camera_screen_to_subtile(cam, sx, sy)
+        emit_formation_move(ctrl, dest, mut out_cmds)
+    } else {
+        single_select_unit(mut ctrl, sx, sy, cam, w)
+    }
+}
+
+fn box_select_units(mut ctrl: InputController, box_rect: Rect2f, cam: Camera, w: World) {
+    ctrl.selected.clear()
+    let scale = FX_SCALE.to_f32()
+    for u in w.units {
+        if u.faction != Faction.Player { continue }
+        let wx = u.pos.x.to_f32() / scale
+        let wy = u.pos.y.to_f32() / scale
+        let (sx, sy) = camera_world_to_screen(cam, wx, wy)
+        if rect2f_contains(box_rect, sx, sy) {
+            ctrl.selected.push(u.id)
+        }
+    }
+}
+
+fn single_select_unit(mut ctrl: InputController, sx: f32, sy: f32, cam: Camera, w: World) {
+    ctrl.selected.clear()
+    let scale = FX_SCALE.to_f32()
+    let pick_radius_sq = (cam.zoom * 0.65) * (cam.zoom * 0.65)
+    let best_id: Option<u32> = .None
+    let best_d2: f32 = pick_radius_sq
+
+    for u in w.units {
+        if u.faction != Faction.Player { continue }
+        let wx = u.pos.x.to_f32() / scale
+        let wy = u.pos.y.to_f32() / scale
+        let (ux, uy) = camera_world_to_screen(cam, wx, wy)
+        let dx = ux - sx
+        let dy = uy - sy
+        let d2 = dx * dx + dy * dy
+        if d2 <= best_d2 {
+            best_d2 = d2
+            best_id = .Some(u.id)
+        }
+    }
+
+    if best_id is .Some(id) {
+        ctrl.selected.push(id)
+    }
+}
+
+/// Emits one `Command.Move` per selected unit in a deterministic square grid formation.
+pub fn emit_formation_move(ctrl: InputController, center: Vec2i, mut out_cmds: Vec<Command>) {
+    let n = ctrl.selected.len()
+    if n == 0u64 { return }
+    let cols = isqrt(n.to_i64())
+    if cols * cols < n.to_i64() { cols += 1 }
+    let rows = (n.to_i64() + cols - 1) / cols
+    let half_w = ((cols - 1) * FORMATION_SPACING) / 2
+    let half_h = ((rows - 1) * FORMATION_SPACING) / 2
+
+    for i in 0..n {
+        let col = i.to_i64() % cols
+        let row = i.to_i64() / cols
+        let ox = col * FORMATION_SPACING - half_w
+        let oy = row * FORMATION_SPACING - half_h
+        out_cmds.push(Command.Move {
+            unit_id: ctrl.selected[i]
+            dest: Vec2i { x: center.x + ox, y: center.y + oy }
+        })
+    }
+}
+
+pub fn controller_on_key(mut ctrl: InputController, mut cam: Camera, key: KeyInput, map_w: i64, map_h: i64, mut out_cmds: Vec<Command>) {
+    match key {
+        .Escape => {
+            ctrl.dragging = false
+            ctrl.mode = OrderMode.Select
+        }
+        .Left => camera_pan_world(mut cam, -2.0, 0.0, map_w, map_h)
+        .Right => camera_pan_world(mut cam, 2.0, 0.0, map_w, map_h)
+        .Up => camera_pan_world(mut cam, 0.0, -2.0, map_w, map_h)
+        .Down => camera_pan_world(mut cam, 0.0, 2.0, map_w, map_h)
+        .Char { ch } => {
+            if ch == 109u32 || ch == 77u32 { // 'm' / 'M'
+                ctrl.mode = if ctrl.mode == OrderMode.Move { OrderMode.Select } else { OrderMode.Move }
+            } else if ch == 115u32 || ch == 83u32 { // 's' / 'S'
+                for id in ctrl.selected {
+                    out_cmds.push(Command.Stop { unit_id: id })
+                }
+            } else if ch == 43u32 || ch == 61u32 { // '+' / '='
+                camera_zoom_at(mut cam, cam.vw * 0.5, cam.vh * 0.5, 1.2, map_w, map_h)
+            } else if ch == 45u32 { // '-'
+                camera_zoom_at(mut cam, cam.vw * 0.5, cam.vh * 0.5, 0.8333333, map_w, map_h)
+            } else if ch == 97u32 || ch == 65u32 { // 'a' / 'A'
+                camera_pan_world(mut cam, -2.0, 0.0, map_w, map_h)
+            } else if ch == 100u32 || ch == 68u32 { // 'd' / 'D'
+                camera_pan_world(mut cam, 2.0, 0.0, map_w, map_h)
+            } else if ch == 119u32 || ch == 87u32 { // 'w' / 'W'
+                camera_pan_world(mut cam, 0.0, -2.0, map_w, map_h)
+            }
+        }
+    }
+}

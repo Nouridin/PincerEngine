@@ -1,0 +1,100 @@
+/// Milestone 1 benchmark: 2,000 bouncing squares in 1/16 px fixed-point math.
+namespace pincer
+
+pub const BENCH_COUNT: u64 = 2000u64
+pub const BENCH_WIDTH: i64 = 1280
+pub const BENCH_HEIGHT: i64 = 720
+pub const BENCH_SQUARE_SIZE: f32 = 8.0
+
+@derive(Copy)
+pub struct BenchSquare {
+    x: i64
+    y: i64
+    vx: i64
+    vy: i64
+    r: u8
+    g: u8
+    b: u8
+}
+
+pub struct BenchState {
+    squares: Vec<BenchSquare> = []
+    vw: i64 = BENCH_WIDTH
+    vh: i64 = BENCH_HEIGHT
+    frame_count: u64 = 0u64
+    fps: u64 = 0u64
+    last_frame_us: u64 = 0u64
+}
+
+@overflow(wrap)
+fn bench_rng_next(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+pub fn bench_state_new(count: u64, vw: i64, vh: i64, seed: u64) -> BenchState {
+    let squares: Vec<BenchSquare> = Vec.with_capacity<BenchSquare>(count)
+    let rng = if seed == 0u64 { 0x9E3779B97F4A7C15u64 } else { seed }
+    let max_x = if vw > 16 { (vw - 16) * 16 } else { 16 }
+    let max_y = if vh > 16 { (vh - 16) * 16 } else { 16 }
+
+    for _i in 0..count {
+        let rx = bench_rng_next(mut rng)
+        let ry = bench_rng_next(mut rng)
+        let rv = bench_rng_next(mut rng)
+        let rc = bench_rng_next(mut rng)
+
+        let vx_raw = (rv % 97u64).to_i64() - 48
+        let vy_raw = ((rv >> 8u64) % 97u64).to_i64() - 48
+        let vx = if vx_raw == 0 { 16 } else { vx_raw }
+        let vy = if vy_raw == 0 { -16 } else { vy_raw }
+
+        squares.push(BenchSquare {
+            x: (rx % max_x.to_u64()).to_i64()
+            y: (ry % max_y.to_u64()).to_i64()
+            vx
+            vy
+            r: (80u64 + (rc & 0x7Fu64)).to_u8()
+            g: (80u64 + ((rc >> 8u64) & 0x7Fu64)).to_u8()
+            b: (100u64 + ((rc >> 16u64) & 0x7Fu64)).to_u8()
+        })
+    }
+
+    BenchState { squares, vw, vh }
+}
+
+pub fn bench_step(mut s: BenchState) {
+    let max_x = if s.vw > 8 { (s.vw - 8) * 16 } else { 0 }
+    let max_y = if s.vh > 8 { (s.vh - 8) * 16 } else { 0 }
+
+    for i in 0..s.squares.len() {
+        let q = s.squares[i]
+        let nx = q.x + q.vx
+        let ny = q.y + q.vy
+        let nvx = q.vx
+        let nvy = q.vy
+
+        if nx < 0 {
+            nx = 0
+            nvx = 0 - nvx
+        } else if nx > max_x {
+            nx = max_x
+            nvx = 0 - nvx
+        }
+
+        if ny < 0 {
+            ny = 0
+            nvy = 0 - nvy
+        } else if ny > max_y {
+            ny = max_y
+            nvy = 0 - nvy
+        }
+
+        s.squares[i] = BenchSquare { x: nx, y: ny, vx: nvx, vy: nvy, ..q }
+    }
+    s.frame_count += 1u64
+}
