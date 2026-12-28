@@ -803,6 +803,45 @@ fn run_bench_window(window_only: bool, max_frames: u64) -> u8 needs { std.sys.St
     0u8
 }
 
+fn run_combat_benchmark(ticks: u64) -> u8 needs { std.sys.Stdio } {
+    let g = combat_bench_new(2026u64)
+    let init_cmds: Vec<GameCommand> = []
+    for u in g.world.units {
+        let dest = if u.faction == Faction.Player {
+            tile_center_subtile(25, 15)
+        } else {
+            tile_center_subtile(22, 15)
+        }
+        init_cmds.push(GameCommand.Move { unit_id: u.id, dest })
+    }
+    let empty: Vec<GameCommand> = []
+    let tick_us: Vec<u64> = Vec.with_capacity<u64>(ticks)
+    let worst_us: u64 = 0u64
+
+    for t in 0u64..ticks {
+        let t0 = std.perf.now_ns()
+        if t == 0u64 {
+            game_step(mut g, init_cmds.view_of())
+        } else {
+            game_step(mut g, empty.view_of())
+        }
+        let dt_us = (std.perf.now_ns() - t0) / 1000u64
+        tick_us.push(dt_us)
+        if dt_us > worst_us { worst_us = dt_us }
+    }
+
+    tick_us.sort()
+    let median_us = if tick_us.is_empty() { 0u64 } else { tick_us[tick_us.len() / 2u64] }
+    let p_alive: u64 = 0u64
+    let e_alive: u64 = 0u64
+    for u in g.world.units {
+        if u.faction == Faction.Player { p_alive += 1u64 } else { e_alive += 1u64 }
+    }
+    let h = game_hash(g)
+    std.sys.Stdio.eprintln("COMBAT BENCH: ticks=${ticks} alive=${g.world.units.len()} (P=${p_alive} E=${e_alive}) median=${median_us} us worst=${worst_us} us hash=${h}")
+    0u8
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     provide { ui.WindowHost } {
         let args = std.os.args()
@@ -811,6 +850,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         let headless = has_flag(args, "--headless")
         let record_path = parse_str_flag(args, "--record")
         let replay_path = parse_str_flag(args, "--replay")
+
+        if has_flag(args, "--bench-combat") {
+            let ticks = if max_frames > 0u64 { max_frames } else { 120u64 }
+            return run_combat_benchmark(ticks)
+        }
 
         if replay_path is .Some(rp) {
             if headless {

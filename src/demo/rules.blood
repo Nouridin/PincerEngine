@@ -192,6 +192,27 @@ pub fn demo_new(seed: u64) -> GameState {
     g
 }
 
+/// Deterministic 1,000-unit combat benchmark setup (500 Player Soldiers vs 500 Enemy Soldiers).
+pub fn combat_bench_new(seed: u64) -> GameState {
+    let g = GameState {
+        world: world_new(seed, 48, 32)
+        player_gold: 0
+        enemy_gold: 0
+    }
+    // Keep one Depot per faction so win-check doesn't end the benchmark on tick 0.
+    let _ = game_spawn_building_internal(mut g, .Player, .Depot, 1, 1)
+    let _ = game_spawn_building_internal(mut g, .Enemy, .Depot, 46, 30)
+    for row in 0..25 {
+        for col in 0..20 {
+            let ppos = tile_center_subtile(2 + col.to_i64(), 3 + row.to_i64())
+            let _ = game_spawn_unit_internal(mut g, .Player, .Soldier, ppos)
+            let epos = tile_center_subtile(26 + col.to_i64(), 3 + row.to_i64())
+            let _ = game_spawn_unit_internal(mut g, .Enemy, .Soldier, epos)
+        }
+    }
+    g
+}
+
 fn find_nearest_depot(g: GameState, faction: Faction, pos: Vec2i) -> Option<Building> {
     let best: Option<Building> = .None
     let best_d2: i64 = 1000000000000
