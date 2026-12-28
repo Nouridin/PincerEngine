@@ -86,6 +86,10 @@ pub struct GameState {
     buildings: Vec<Building> = []
     nodes: Vec<ResourceNode> = []
     metas: Vec<UnitMeta> = []
+    /// Derived ID -> index maps (excluded from `game_hash`).
+    meta_index: Map<u32, u64> = Map.new()
+    node_index: Map<u32, u64> = Map.new()
+    building_index: Map<u32, u64> = Map.new()
     player_gold: i64 = 100
     enemy_gold: i64 = 60
     next_building_id: u32 = 1u32
@@ -93,7 +97,7 @@ pub struct GameState {
     winner: Option<Faction> = .None
 }
 
-fn game_find_meta(g: GameState, unit_id: u32) -> Option<u64> {
+pub fn game_find_meta_linear(g: GameState, unit_id: u32) -> Option<u64> {
     for i in 0..g.metas.len() {
         if g.metas[i].unit_id == unit_id {
             return .Some(i)
@@ -102,16 +106,19 @@ fn game_find_meta(g: GameState, unit_id: u32) -> Option<u64> {
     .None
 }
 
-fn game_find_unit(g: GameState, unit_id: u32) -> Option<u64> {
-    for i in 0..g.world.units.len() {
-        if g.world.units[i].id == unit_id {
-            return .Some(i)
-        }
-    }
-    .None
+pub fn game_find_meta(g: GameState, unit_id: u32) -> Option<u64> {
+    g.meta_index.lookup(unit_id)
 }
 
-fn game_find_node(g: GameState, node_id: u32) -> Option<u64> {
+pub fn game_find_unit_linear(g: GameState, unit_id: u32) -> Option<u64> {
+    world_find_unit_index_linear(g.world, unit_id)
+}
+
+pub fn game_find_unit(g: GameState, unit_id: u32) -> Option<u64> {
+    world_find_unit_index(g.world, unit_id)
+}
+
+pub fn game_find_node_linear(g: GameState, node_id: u32) -> Option<u64> {
     for i in 0..g.nodes.len() {
         if g.nodes[i].id == node_id {
             return .Some(i)
@@ -120,13 +127,33 @@ fn game_find_node(g: GameState, node_id: u32) -> Option<u64> {
     .None
 }
 
-fn game_find_building(g: GameState, building_id: u32) -> Option<u64> {
+pub fn game_find_node(g: GameState, node_id: u32) -> Option<u64> {
+    g.node_index.lookup(node_id)
+}
+
+pub fn game_find_building_linear(g: GameState, building_id: u32) -> Option<u64> {
     for i in 0..g.buildings.len() {
         if g.buildings[i].id == building_id {
             return .Some(i)
         }
     }
     .None
+}
+
+pub fn game_find_building(g: GameState, building_id: u32) -> Option<u64> {
+    g.building_index.lookup(building_id)
+}
+
+fn game_rebuild_entity_indexes(mut g: GameState) {
+    world_rebuild_unit_index(mut g.world)
+    g.meta_index.clear()
+    for i in 0..g.metas.len() {
+        g.meta_index.insert(g.metas[i].unit_id, i)
+    }
+    g.building_index.clear()
+    for i in 0..g.buildings.len() {
+        g.building_index.insert(g.buildings[i].id, i)
+    }
 }
 
 pub fn game_gold(g: GameState, faction: Faction) -> i64 {
@@ -145,7 +172,9 @@ fn game_add_gold(mut g: GameState, faction: Faction, delta: i64) {
 
 fn game_spawn_unit_internal(mut g: GameState, faction: Faction, kind: UnitKind, pos: Vec2i) -> u32 {
     let id = world_spawn_unit(mut g.world, faction, kind, pos)
+    let mix = g.metas.len()
     g.metas.push(UnitMeta { unit_id: id })
+    g.meta_index.insert(id, mix)
     id
 }
 
@@ -153,7 +182,9 @@ fn game_spawn_building_internal(mut g: GameState, faction: Faction, kind: Buildi
     let id = g.next_building_id
     g.next_building_id += 1u32
     let hp = building_max_hp(kind)
+    let bix = g.buildings.len()
     g.buildings.push(Building { id, faction, kind, tx, ty, hp, max_hp: hp })
+    g.building_index.insert(id, bix)
     id
 }
 
@@ -161,7 +192,9 @@ fn game_spawn_node_internal(mut g: GameState, tx: i64, ty: i64, amount: i64) -> 
     let id = g.next_node_id
     g.next_node_id += 1u32
     let _ = tilemap_set(mut g.world.map, tx, ty, TileKind.Resource)
+    let nix = g.nodes.len()
     g.nodes.push(ResourceNode { id, tx, ty, amount })
+    g.node_index.insert(id, nix)
     id
 }
 
@@ -415,6 +448,9 @@ fn game_update_combat(mut g: GameState) {
         }
     }
     g.buildings = move alive_buildings
+
+    // Keep derived ID -> index maps synchronized after removals/compaction.
+    game_rebuild_entity_indexes(mut g)
 }
 
 fn game_check_winner(mut g: GameState) {

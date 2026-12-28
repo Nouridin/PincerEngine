@@ -14,6 +14,8 @@ pub struct World {
     flow_cache: FlowCache
     next_unit_id: u32 = 1u32
     units: Vec<Unit> = []
+    /// Derived ID -> index map (excluded from `world_hash`).
+    unit_index: Map<u32, u64> = Map.new()
 }
 
 fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
@@ -38,6 +40,7 @@ pub fn world_new(seed: u64, map_w: i64, map_h: i64) -> World {
         flow_cache: flow_cache_new()
         next_unit_id: 1u32
         units: []
+        unit_index: Map.new()
     }
 }
 
@@ -48,7 +51,15 @@ fn world_clamp_pos(w: World, p: Vec2i) -> Vec2i {
     }
 }
 
-fn world_find_unit_index(w: World, unit_id: u32) -> Option<u64> {
+/// Rebuilds derived `unit_index` from `w.units` after compaction or external replacement.
+pub fn world_rebuild_unit_index(mut w: World) {
+    w.unit_index.clear()
+    for i in 0..w.units.len() {
+        w.unit_index.insert(w.units[i].id, i)
+    }
+}
+
+pub fn world_find_unit_index_linear(w: World, unit_id: u32) -> Option<u64> {
     for i in 0..w.units.len() {
         if w.units[i].id == unit_id {
             return .Some(i)
@@ -57,11 +68,16 @@ fn world_find_unit_index(w: World, unit_id: u32) -> Option<u64> {
     .None
 }
 
+pub fn world_find_unit_index(w: World, unit_id: u32) -> Option<u64> {
+    w.unit_index.lookup(unit_id)
+}
+
 pub fn world_spawn_unit(mut w: World, faction: Faction, kind: UnitKind, pos: Vec2i) -> u32 {
     let id = w.next_unit_id
     w.next_unit_id += 1u32
     let clamped = world_clamp_pos(w, pos)
     let hp = unit_max_hp(kind)
+    let ix = w.units.len()
     w.units.push(Unit {
         id
         faction
@@ -72,6 +88,7 @@ pub fn world_spawn_unit(mut w: World, faction: Faction, kind: UnitKind, pos: Vec
         max_hp: hp
         speed: unit_speed(kind)
     })
+    w.unit_index.insert(id, ix)
     id
 }
 

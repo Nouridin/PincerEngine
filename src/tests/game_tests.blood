@@ -65,3 +65,41 @@ test "demo game reaches deterministic player victory over simple AI" {
     assert gb.winner == .Some(Faction.Player)
     assert game_hash(ga) == game_hash(gb)
 }
+
+test "indexed lookups match linear scans after many spawns and removals" {
+    let g = combat_bench_new(77u64)
+    let init_cmds: Vec<GameCommand> = []
+    for u in g.world.units {
+        let dest = if u.faction == Faction.Player {
+            tile_center_subtile(25, 15)
+        } else {
+            tile_center_subtile(22, 15)
+        }
+        init_cmds.push(GameCommand.Move { unit_id: u.id, dest })
+    }
+    let empty: Vec<GameCommand> = []
+    game_step(mut g, init_cmds.view_of())
+    for _ in 0..200 {
+        game_step(mut g, empty.view_of())
+    }
+    // Many units have died and vectors have been compacted.
+    assert g.world.units.len() < 1000u64
+
+    // Compare indexed lookup against linear scan for every ID ever spawned (plus missing IDs).
+    let id: u32 = 1u32
+    while id <= g.world.next_unit_id + 5u32 {
+        assert game_find_unit(g, id) == game_find_unit_linear(g, id)
+        assert game_find_meta(g, id) == game_find_meta_linear(g, id)
+        id += 1u32
+    }
+    let bid: u32 = 1u32
+    while bid <= g.next_building_id + 3u32 {
+        assert game_find_building(g, bid) == game_find_building_linear(g, bid)
+        bid += 1u32
+    }
+    let nid: u32 = 1u32
+    while nid <= g.next_node_id + 3u32 {
+        assert game_find_node(g, nid) == game_find_node_linear(g, nid)
+        nid += 1u32
+    }
+}
